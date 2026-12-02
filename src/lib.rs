@@ -7,10 +7,19 @@ mod model;
 
 pub use delivery::{DeckDelivery, Delivery, DueCard, Gap, Show, Window, per_deck_shows};
 pub use disk::{
-    DiskError, MemoryRow, Root, export_apkg, export_text, import_apkg, import_text, map_notes,
-    memory_rows, open_root, retain_notes, write_memory_row,
+    DiskError, DueUpdate, MemoryRow, Root, export_apkg, export_text, import_apkg, import_text,
+    load_library_notes, map_notes, memory_rows, open_root, publish_library, retain_notes,
+    write_due_times, write_memory_row,
 };
-pub use format::{FormatError, accept_apkg, accept_path, accept_text};
+pub use format::{
+    FormatError, accept_apkg, accept_path, accept_sheet, accept_text, collection_over_limit,
+    package_over_limit,
+};
 pub use memory::{Grade, Scheduled, grade_choice, schedule};
-pub use merge::{ApplyReport, Library, apply_apkg, apply_text};
-pub use model::{Choice, ChoiceId, DeckName, Guid, Import, Note, NoteBody};
+pub use merge::{
+    ApplyReport, Duplicate, Library, PlanError, RowEffect, SheetForm, apply_apkg, apply_file,
+    apply_notes, apply_text, effects,
+};
+pub use model::{
+    Choice, ChoiceId, DeckName, Guid, Import, Note, NoteBody, NoteKind, ParsedRow, TextFile,
+};

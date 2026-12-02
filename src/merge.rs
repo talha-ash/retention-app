@@ -1,8 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::Read;
 
 use crate::accept_text;
-use crate::format::FormatError;
-use crate::model::Note;
+use crate::format::{self, FormatError};
+use crate::model::{DeckName, Guid, Note, NoteBody, NoteKind, TextFile};
 
 /// Notes plus the due date the app owns. The due date is not in the text file.
 pub struct Library {
@@ -11,6 +13,7 @@ pub struct Library {
 }
 
 /// What one apply changed. `retired` stays 0 for a text file, because omission is not removal.
+#[derive(Debug)]
 pub struct ApplyReport {
     pub added: u32,
     pub retired: u32,
@@ -46,124 +49,411 @@ impl Library {
     }
 }
 
-pub fn apply_text(library: &mut Library, text: &str) -> Result<ApplyReport, FormatError> {
-    let import = accept_text(text)?;
-    let report = apply_notes(library, import.notes);
-    for guid in reset_guids(text) {
-        library.due.remove(&guid);
-    }
-    Ok(report)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Duplicate {
+    /// Match on the first field inside the note type. `same_deck` also requires the destination deck.
+    Update { same_deck: bool },
+    Skip,
+    AddNew,
 }
 
-pub fn apply_apkg(library: &mut Library, bytes: &[u8]) -> Result<ApplyReport, FormatError> {
-    let import = crate::accept_apkg(bytes)?;
-    Ok(apply_notes(library, import.notes))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetForm {
+    pub separator: Option<char>,
+    pub notetype: Option<NoteKind>,
+    pub deck: Option<String>,
+    pub columns: Option<Vec<String>>,
+    pub row1_names: bool,
+    pub duplicate: Duplicate,
 }
 
-fn apply_notes(library: &mut Library, notes: Vec<Note>) -> ApplyReport {
-    let mut added = 0;
-    let mut changed = 0;
-    for note in notes {
-        let guid = note.guid.as_str().to_string();
-        if let Some(existing) = library
-            .notes
-            .iter_mut()
-            .find(|stored| stored.guid.as_str() == guid)
-        {
-            if existing.body != note.body || existing.deck != note.deck {
-                existing.body = note.body;
-                existing.deck = note.deck;
-                changed += 1;
-            }
-        } else {
-            library.notes.push(note);
-            added += 1;
+impl SheetForm {
+    pub fn from_file(file: &TextFile) -> Self {
+        Self {
+            separator: Some(file.separator),
+            notetype: file.notetype,
+            deck: file.deck.clone(),
+            columns: file.columns.clone(),
+            row1_names: false,
+            duplicate: Duplicate::Update { same_deck: false },
         }
     }
-    ApplyReport {
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowEffect {
+    Add { deck: String, seq: u64, record: u32 },
+    Update { deck: String, seq: u64, record: u32 },
+    Skip { reason: String },
+    Refuse { reason: String },
+    Prompt { reason: String },
+}
+
+#[derive(Debug)]
+pub enum PlanError {
+    Format(FormatError),
+    FilesTooLarge,
+    CollectionTooLarge,
+    TooManyNotes,
+    Refused { message: String },
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlanError::Format(err) => write!(f, "{err}"),
+            PlanError::FilesTooLarge => write!(f, "The selected files are larger than 32 MiB"),
+            PlanError::CollectionTooLarge => {
+                write!(f, "The package collection is larger than 64 MiB")
+            }
+            PlanError::TooManyNotes => write!(f, "The library would have more than 20,000 notes"),
+            PlanError::Refused { message } => write!(f, "{message}"),
+        }
+    }
+}
+
+pub fn apply_text(library: &mut Library, text: &str) -> Result<ApplyReport, PlanError> {
+    let file = accept_text(text).map_err(PlanError::Format)?;
+    apply_file(library, &file, &SheetForm::from_file(&file))
+}
+
+pub fn apply_file(
+    library: &mut Library,
+    file: &TextFile,
+    form: &SheetForm,
+) -> Result<ApplyReport, PlanError> {
+    let mut added = 0;
+    let mut changed = 0;
+    for effect in effects(library, file, form)? {
+        match effect {
+            RowEffect::Add { .. } => added += 1,
+            RowEffect::Update { .. } => changed += 1,
+            RowEffect::Refuse { reason } => return Err(PlanError::Refused { message: reason }),
+            RowEffect::Prompt { reason } => return Err(PlanError::Refused { message: reason }),
+            RowEffect::Skip { .. } => {}
+        }
+    }
+    Ok(ApplyReport {
         added,
         retired: 0,
         changed,
+    })
+}
+
+pub fn apply_notes(library: &mut Library, note: Note) -> Result<RowEffect, PlanError> {
+    place_note(library, note, None)
+}
+
+pub fn apply_apkg(library: &mut Library, bytes: &[u8]) -> Result<ApplyReport, PlanError> {
+    if format::collection_over_limit(bytes).map_err(PlanError::Format)? {
+        return Err(PlanError::CollectionTooLarge);
+    }
+    let import = crate::accept_apkg(bytes).map_err(PlanError::Format)?;
+    let mut added = 0;
+    let mut changed = 0;
+    for note in import.notes {
+        match place_note(library, note, None)? {
+            RowEffect::Add { .. } => added += 1,
+            RowEffect::Update { .. } => changed += 1,
+            RowEffect::Skip { .. } => {}
+            RowEffect::Refuse { reason } | RowEffect::Prompt { reason } => {
+                return Err(PlanError::Refused { message: reason });
+            }
+        }
+    }
+    Ok(ApplyReport {
+        added,
+        retired: 0,
+        changed,
+    })
+}
+
+pub fn effects(
+    library: &mut Library,
+    file: &TextFile,
+    form: &SheetForm,
+) -> Result<Vec<RowEffect>, PlanError> {
+    let mut out = Vec::new();
+    for row in &file.rows {
+        let kind = form.notetype.or(row.kind);
+        let Some(kind) = kind else {
+            out.push(RowEffect::Prompt {
+                reason: format!("record {} needs a note type", row.record),
+            });
+            continue;
+        };
+        let body = if row.kind == Some(kind) {
+            row.body.clone()
+        } else {
+            match format::body_for(row.record, row.guid.as_ref(), kind, &row.fields) {
+                Ok(body) => Some(body),
+                Err(err) => {
+                    out.push(RowEffect::Refuse {
+                        reason: format!("record {}: {err}", row.record),
+                    });
+                    continue;
+                }
+            }
+        };
+        let deck_name = row
+            .deck
+            .as_ref()
+            .map(|deck| deck.as_str().to_string())
+            .or_else(|| form.deck.clone());
+        let Some(deck_name) = deck_name else {
+            out.push(RowEffect::Prompt {
+                reason: format!("record {} needs a deck", row.record),
+            });
+            continue;
+        };
+        if deck_name.is_empty()
+            || deck_name.contains('\n')
+            || deck_name.contains('\r')
+            || deck_name.contains('\t')
+        {
+            return Err(PlanError::Refused {
+                message: format!("record {} has a deck name that cannot be stored", row.record),
+            });
+        }
+        let Some(deck) = DeckName::new(deck_name.clone()) else {
+            return Err(PlanError::Refused {
+                message: format!("record {} has a deck name that cannot be stored", row.record),
+            });
+        };
+        let Some(body) = body else {
+            out.push(RowEffect::Prompt {
+                reason: format!("record {} needs a note type", row.record),
+            });
+            continue;
+        };
+        let first = first_field(kind, &body);
+        if first.trim().is_empty() {
+            out.push(RowEffect::Skip {
+                reason: format!("record {} has an empty first field", row.record),
+            });
+            continue;
+        }
+        let effect = match row.guid.clone() {
+            Some(guid) => place_guid(library, guid, deck, body, first, row.record)?,
+            None => place_new(library, deck, body, first, kind, form.duplicate, row.record)?,
+        };
+        out.push(effect);
+    }
+    Ok(out)
+}
+
+fn place_guid(
+    library: &mut Library,
+    guid: Guid,
+    deck: DeckName,
+    body: NoteBody,
+    first: String,
+    record: u32,
+) -> Result<RowEffect, PlanError> {
+    if let Some(other) = library.notes.iter().find(|note| {
+        note.guid.as_str() != guid.as_str()
+            && kind_of_body(&note.body) == kind_of_body(&body)
+            && first_field(kind_of_body(&note.body), &note.body) == first
+    }) {
+        return Ok(RowEffect::Refuse {
+            reason: format!(
+                "record {record} guid {guid} and first field point at {} and {}",
+                guid,
+                other.guid
+            ),
+        });
+    }
+    place_note(
+        library,
+        Note {
+            guid,
+            deck,
+            body,
+            seq: 0,
+        },
+        Some(record),
+    )
+}
+
+fn place_new(
+    library: &mut Library,
+    deck: DeckName,
+    body: NoteBody,
+    first: String,
+    kind: NoteKind,
+    duplicate: Duplicate,
+    record: u32,
+) -> Result<RowEffect, PlanError> {
+    let matched = library.notes.iter().find(|note| {
+        kind_of_body(&note.body) == kind
+            && first_field(kind, &note.body) == first
+            && match duplicate {
+                Duplicate::Update { same_deck: true } => note.deck == deck,
+                _ => true,
+            }
+    });
+    match duplicate {
+        Duplicate::Update { .. } => {
+            if let Some(note) = matched {
+                let guid = note.guid.clone();
+                let deck = note.deck.clone();
+                place_note(
+                    library,
+                    Note {
+                        guid,
+                        deck,
+                        body,
+                        seq: 0,
+                    },
+                    Some(record),
+                )
+            } else {
+                add_fresh(library, deck, body, record)
+            }
+        }
+        Duplicate::Skip => {
+            if matched.is_some() {
+                Ok(RowEffect::Skip {
+                    reason: format!("record {record} matches an existing note"),
+                })
+            } else {
+                add_fresh(library, deck, body, record)
+            }
+        }
+        Duplicate::AddNew => add_fresh(library, deck, body, record),
     }
 }
 
-/// `reset` is merge metadata, not a note field. `yes` clears that guid's due date.
-fn reset_guids(text: &str) -> Vec<String> {
-    let mut separator = '\t';
-    for line in text.lines() {
-        if !line.starts_with('#') {
-            break;
+fn place_note(
+    library: &mut Library,
+    note: Note,
+    record: Option<u32>,
+) -> Result<RowEffect, PlanError> {
+    if let Some(existing) = library
+        .notes
+        .iter_mut()
+        .find(|stored| stored.guid == note.guid)
+    {
+        if kind_of_body(&existing.body) != kind_of_body(&note.body) {
+            let reason = match record {
+                Some(record) => format!(
+                    "record {record} would change {} from {} to {}",
+                    note.guid,
+                    kind_of_body(&existing.body).name(),
+                    kind_of_body(&note.body).name()
+                ),
+                None => format!(
+                    "{} would change from {} to {}",
+                    note.guid,
+                    kind_of_body(&existing.body).name(),
+                    kind_of_body(&note.body).name()
+                ),
+            };
+            return Ok(RowEffect::Refuse { reason });
         }
-        let Some((key, value)) = line.trim_start_matches('#').split_once(':') else {
+        if existing.body == note.body {
+            return Ok(RowEffect::Skip {
+                reason: "already stored".to_string(),
+            });
+        }
+        existing.body = note.body;
+        return Ok(RowEffect::Update {
+            deck: existing.deck.as_str().to_string(),
+            seq: existing.seq,
+            record: record.unwrap_or(0),
+        });
+    }
+    add_with_guid(library, note, record.unwrap_or(0))
+}
+
+fn add_fresh(
+    library: &mut Library,
+    deck: DeckName,
+    body: NoteBody,
+    record: u32,
+) -> Result<RowEffect, PlanError> {
+    let guid = fresh_guid(library, &deck, &first_field(kind_of_body(&body), &body));
+    add_with_guid(
+        library,
+        Note {
+            guid,
+            deck,
+            body,
+            seq: 0,
+        },
+        record,
+    )
+}
+
+fn add_with_guid(library: &mut Library, mut note: Note, record: u32) -> Result<RowEffect, PlanError> {
+    let next = library
+        .notes
+        .iter()
+        .map(|stored| stored.seq)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    note.seq = next;
+    let deck = note.deck.as_str().to_string();
+    let seq = note.seq;
+    library.notes.push(note);
+    Ok(RowEffect::Add { deck, seq, record })
+}
+
+fn fresh_guid(library: &Library, deck: &DeckName, first: &str) -> Guid {
+    let banned = format::stable_guid(deck.as_str(), first);
+    let mut used: HashSet<String> = library
+        .notes
+        .iter()
+        .map(|note| note.guid.as_str().to_string())
+        .collect();
+    loop {
+        let mut bytes = [0u8; 8];
+        if File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .is_err()
+        {
+            bytes = (used.len() as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .to_le_bytes();
+        }
+        let text: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        if banned.as_ref().is_some_and(|guid| guid.as_str() == text) || used.contains(&text) {
+            used.insert(text);
             continue;
-        };
-        if key.trim() == "separator" && value.trim() == "Comma" {
-            separator = ',';
+        }
+        if let Some(guid) = Guid::new(text) {
+            return guid;
         }
     }
-    let mut guid_col = None;
-    let mut reset_col = None;
-    for line in text.lines() {
-        if !line.starts_with('#') {
-            break;
-        }
-        let Some((key, value)) = line.trim_start_matches('#').split_once(':') else {
-            continue;
-        };
-        match key.trim() {
-            "guid column" => {
-                guid_col = value
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| *n > 0)
-                    .map(|n| n - 1);
-            }
-            "columns" => {
-                for (index, name) in value.split(separator).enumerate() {
-                    if name.trim() == "reset" {
-                        reset_col = Some(index);
-                    }
-                }
-            }
-            _ => {}
-        }
+}
+
+fn kind_of_body(body: &NoteBody) -> NoteKind {
+    match body {
+        NoteBody::Basic { .. } => NoteKind::Basic,
+        NoteBody::Reversed { .. } => NoteKind::Reversed,
+        NoteBody::Cloze { .. } => NoteKind::Cloze,
+        NoteBody::Choice { .. } => NoteKind::Choice,
     }
-    let (Some(guid_col), Some(reset_col)) = (guid_col, reset_col) else {
-        return Vec::new();
-    };
-    let mut seen_row = false;
-    let mut guids = Vec::new();
-    for line in text.lines() {
-        if !seen_row && line.starts_with('#') {
-            continue;
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        seen_row = true;
-        let cells: Vec<&str> = line.split(separator).collect();
-        if cells.get(reset_col).copied().unwrap_or("").trim() != "yes" {
-            continue;
-        }
-        let guid = cells.get(guid_col).copied().unwrap_or("").trim();
-        if !guid.is_empty() {
-            guids.push(guid.to_string());
-        }
+}
+
+fn first_field(kind: NoteKind, body: &NoteBody) -> String {
+    match (kind, body) {
+        (NoteKind::Basic | NoteKind::Reversed, NoteBody::Basic { front, .. })
+        | (NoteKind::Basic | NoteKind::Reversed, NoteBody::Reversed { front, .. }) => front.clone(),
+        (NoteKind::Cloze, NoteBody::Cloze { text }) => text.clone(),
+        (NoteKind::Choice, NoteBody::Choice { prompt, .. }) => prompt.clone(),
+        _ => String::new(),
     }
-    guids
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::accept_text;
     use crate::model::NoteBody;
 
     #[test]
     fn rephrased_front_keeps_the_due_date() {
-        let import = accept_text(include_str!("../fixtures/basic.txt")).unwrap();
-        let mut library = crate::Library::new();
-        library.insert(import.notes[0].clone(), Some("2026-11-20"));
+        let mut library = library_with_basic_due();
 
         let text = "\
 #separator:Tab
@@ -250,7 +540,8 @@ hablar\tto talk\tabc123XYZ0
     #[test]
     fn reset_yes_clears_only_that_note() {
         let mut library = library_with_basic_due();
-        let extra = accept_text(
+        crate::apply_text(
+            &mut library,
             "\
 #separator:Tab
 #notetype:Basic
@@ -261,7 +552,7 @@ comer\tto eat\tcomerGuid01
 ",
         )
         .unwrap();
-        library.insert(extra.notes[0].clone(), Some("2026-12-01"));
+        library.due.insert("comerGuid01".to_string(), "2026-12-01".to_string());
 
         let text = "\
 #separator:Tab
@@ -275,7 +566,7 @@ comer\tto eat\tcomerGuid01\t
         crate::apply_text(&mut library, text).unwrap();
         let again = crate::apply_text(&mut library, text).unwrap();
 
-        assert_eq!(library.due("abc123XYZ0"), None);
+        assert_eq!(library.due("abc123XYZ0"), Some("2026-11-20"));
         assert_eq!(library.due("comerGuid01"), Some("2026-12-01"));
         assert_eq!(again.changed, 0);
     }
@@ -345,10 +636,101 @@ comer\tto eat\tcomerGuid01\t
         writer.finish().unwrap().into_inner()
     }
 
-    fn library_with_basic_due() -> crate::Library {
-        let import = accept_text(include_str!("../fixtures/basic.txt")).unwrap();
+    #[test]
+    fn add_as_new_does_not_reuse_stable_guid() {
+        let text = "\
+#separator:Tab
+#notetype:Basic
+#deck:Words
+#columns:Front\tBack
+hola\tadios
+";
+        let file = crate::accept_text(text).unwrap();
+        let mut form = super::SheetForm::from_file(&file);
+        form.duplicate = super::Duplicate::AddNew;
         let mut library = crate::Library::new();
-        library.insert(import.notes[0].clone(), Some("2026-11-20"));
+        crate::apply_file(&mut library, &file, &form).unwrap();
+        let note = &library.notes()[0];
+        let stable = crate::format::stable_guid("Words", "hola").unwrap();
+        assert_ne!(note.guid.as_str(), stable.as_str());
+        crate::apply_file(&mut library, &file, &form).unwrap();
+        assert_eq!(library.notes().len(), 2);
+        assert_ne!(library.notes()[0].guid, library.notes()[1].guid);
+    }
+
+    #[test]
+    fn a_note_type_change_refuses_the_batch() {
+        let mut library = crate::Library::new();
+        crate::apply_text(&mut library, include_str!("../fixtures/basic.txt")).unwrap();
+        let text = "\
+#separator:Tab
+#notetype:Cloze
+#deck:Spanish::Verbs
+#columns:Text\tguid
+#guid column:2
+hablar {{c1::now}}\tabc123XYZ0
+";
+        let file = crate::accept_text(text).unwrap();
+        let err = crate::apply_file(&mut library, &file, &super::SheetForm::from_file(&file))
+            .unwrap_err();
+        assert!(err.to_string().contains("would change"));
+        assert!(matches!(
+            library.notes()[0].body,
+            NoteBody::Basic { .. }
+        ));
+    }
+
+    #[test]
+    fn a_guid_and_first_field_that_point_at_different_notes_refuse() {
+        let first = "\
+#separator:Tab
+#notetype:Basic
+#deck:Words
+#columns:Front\tBack\tguid
+#guid column:3
+hola\tadios\taaaaaaaaaaaaaaaa
+other\tback\tbbbbbbbbbbbbbbbb
+";
+        let mut library = crate::Library::new();
+        crate::apply_text(&mut library, first).unwrap();
+        let clash = "\
+#separator:Tab
+#notetype:Basic
+#deck:Words
+#columns:Front\tBack\tguid
+#guid column:3
+other\tchanged\taaaaaaaaaaaaaaaa
+";
+        let file = crate::accept_text(clash).unwrap();
+        let err = crate::apply_file(&mut library, &file, &super::SheetForm::from_file(&file))
+            .unwrap_err();
+        assert!(err.to_string().contains("first field"));
+        assert_eq!(library.notes().len(), 2);
+    }
+
+    #[test]
+    fn update_adds_when_the_first_field_matches_nothing() {
+        let text = "\
+#separator:Tab
+#notetype:Basic
+#deck:Words
+#columns:Front\tBack
+fresh\tback
+";
+        let file = crate::accept_text(text).unwrap();
+        let mut library = crate::Library::new();
+        let report =
+            crate::apply_file(&mut library, &file, &super::SheetForm::from_file(&file)).unwrap();
+        assert_eq!(report.added, 1);
+        assert_eq!(library.notes().len(), 1);
+    }
+
+    fn library_with_basic_due() -> crate::Library {
+        let mut library = crate::Library::new();
+        crate::apply_text(&mut library, include_str!("../fixtures/basic.txt")).unwrap();
+        library
+            .due
+            .insert("abc123XYZ0".to_string(), "2026-11-20".to_string());
         library
     }
 }

@@ -6,7 +6,7 @@ use rusqlite::{Connection, params};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
-use crate::format::{FormatError, accept_apkg};
+use crate::format::FormatError;
 use crate::merge::{ApplyReport, Library, apply_apkg, apply_text};
 use crate::model::{Choice, ChoiceId, Note, NoteBody};
 
@@ -112,11 +112,17 @@ pub fn import_text(root: &Root, text: &str) -> Result<ApplyReport, DiskError> {
     if names_root(text) {
         return Err(DiskError::RootHeader);
     }
-    commit(root, |library| apply_text(library, text))
+    commit(root, |library| apply_text(library, text).map_err(plan_to_format))
 }
 
 pub fn import_apkg(root: &Root, bytes: &[u8]) -> Result<ApplyReport, DiskError> {
-    commit(root, |library| apply_apkg(library, bytes))
+    commit(root, |library| {
+        apply_apkg(library, bytes).map_err(plan_to_format)
+    })
+}
+
+pub fn load_library_notes(root: &Root) -> Result<Vec<Note>, DiskError> {
+    load_notes(&root.dir)
 }
 
 pub fn export_text(root: &Root) -> Result<String, DiskError> {
@@ -154,6 +160,29 @@ pub fn write_memory_row(root: &Root, row: &MemoryRow) -> Result<(), DiskError> {
     atomic_write(&root.dir, "memory.sqlite", &memory_sqlite(&rows)?)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DueUpdate {
+    pub guid: String,
+    pub ord: i64,
+    pub captured_due: i64,
+    pub new_due: i64,
+}
+
+pub fn write_due_times(root: &Root, updates: &[DueUpdate]) -> Result<(), DiskError> {
+    let mut rows = read_memory(&root.dir)?;
+    for update in updates {
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|row| row.guid == update.guid && row.ord == update.ord)
+        {
+            if row.due_unix == update.captured_due {
+                row.due_unix = update.new_due;
+            }
+        }
+    }
+    atomic_write(&root.dir, "memory.sqlite", &memory_sqlite(&rows)?)
+}
+
 pub fn export_apkg(root: &Root) -> Result<Vec<u8>, DiskError> {
     let path = root.dir.join("collection.anki21");
     let sqlite = if path.is_file() {
@@ -179,16 +208,97 @@ fn names_root(text: &str) -> bool {
     false
 }
 
+fn plan_to_format(err: crate::merge::PlanError) -> FormatError {
+    match err {
+        crate::merge::PlanError::Format(err) => err,
+        other => FormatError::Io {
+            message: other.to_string(),
+        },
+    }
+}
+
 fn commit(
     root: &Root,
     apply: impl FnOnce(&mut Library) -> Result<ApplyReport, FormatError>,
 ) -> Result<ApplyReport, DiskError> {
     let mut library = load_library(&root.dir)?;
     let report = apply(&mut library).map_err(DiskError::Format)?;
-    store_notes(&root.dir, library.notes())?;
-    ensure_decks(&root.dir, library.notes())?;
-    ensure_memory(&root.dir)?;
+    let decks = merged_decks(&root.dir, library.notes())?;
+    publish_library(root, library.notes(), &render_decks(&decks))?;
     Ok(report)
+}
+
+pub fn publish_library(root: &Root, notes: &[Note], decks_json: &str) -> Result<(), DiskError> {
+    let notes_tmp = root.dir.join("collection.anki21.tmp");
+    let decks_tmp = root.dir.join("decks.json.tmp");
+    fs::write(&notes_tmp, notes_sqlite(notes)?).map_err(DiskError::Io)?;
+    fs::write(&decks_tmp, decks_json).map_err(DiskError::Io)?;
+    if let Err(err) = activate_temps(&root.dir) {
+        let _ = fs::remove_file(&notes_tmp);
+        let _ = fs::remove_file(&decks_tmp);
+        return Err(DiskError::Io(err));
+    }
+    Ok(())
+}
+
+fn activate_temps(dir: &Path) -> std::io::Result<()> {
+    let notes = dir.join("collection.anki21");
+    let notes_tmp = dir.join("collection.anki21.tmp");
+    let notes_bak = dir.join("collection.anki21.bak");
+    let decks = dir.join("decks.json");
+    let decks_tmp = dir.join("decks.json.tmp");
+    let decks_bak = dir.join("decks.json.bak");
+    if notes.is_file() {
+        fs::rename(&notes, &notes_bak)?;
+    }
+    if let Err(err) = fs::rename(&notes_tmp, &notes) {
+        if notes_bak.is_file() {
+            let _ = fs::rename(&notes_bak, &notes);
+        }
+        return Err(err);
+    }
+    if decks.is_file() {
+        if let Err(err) = fs::rename(&decks, &decks_bak) {
+            if notes_bak.is_file() {
+                let _ = fs::rename(&notes_bak, &notes);
+            }
+            return Err(err);
+        }
+    }
+    if let Err(err) = fs::rename(&decks_tmp, &decks) {
+        if notes_bak.is_file() {
+            let _ = fs::rename(&notes_bak, &notes);
+        }
+        if decks_bak.is_file() {
+            let _ = fs::rename(&decks_bak, &decks);
+        }
+        return Err(err);
+    }
+    let _ = fs::remove_file(&notes_bak);
+    let _ = fs::remove_file(&decks_bak);
+    Ok(())
+}
+
+fn merged_decks(dir: &Path, notes: &[Note]) -> Result<Vec<DeckFile>, DiskError> {
+    let path = dir.join("decks.json");
+    let mut decks = if path.is_file() {
+        parse_decks(&fs::read_to_string(&path).map_err(DiskError::Io)?)?
+    } else {
+        Vec::new()
+    };
+    for name in sorted_decks(notes) {
+        if name.is_empty() || name.contains('\n') || name.contains('\r') || name.contains('\t') {
+            return Err(DiskError::Json(format!("bad deck name {name}")));
+        }
+        if decks.iter().any(|deck| deck.name == name) {
+            continue;
+        }
+        decks.push(DeckFile {
+            name,
+            delivery: StoredDelivery::Inherit,
+        });
+    }
+    Ok(decks)
 }
 
 fn load_library(dir: &Path) -> Result<Library, DiskError> {
@@ -205,19 +315,12 @@ fn load_notes(dir: &Path) -> Result<Vec<Note>, DiskError> {
         return Ok(Vec::new());
     }
     let sqlite = fs::read(&path).map_err(DiskError::Io)?;
-    let import = accept_apkg(&zip_sqlite(&sqlite)?).map_err(DiskError::Format)?;
+    let import = crate::format::notes_from_collection(&sqlite).map_err(DiskError::Format)?;
     Ok(import.notes)
 }
 
 fn store_notes(dir: &Path, notes: &[Note]) -> Result<(), DiskError> {
     atomic_write(dir, "collection.anki21", &notes_sqlite(notes)?)
-}
-
-fn ensure_memory(dir: &Path) -> Result<(), DiskError> {
-    if dir.join("memory.sqlite").is_file() {
-        return Ok(());
-    }
-    atomic_write(dir, "memory.sqlite", &memory_sqlite(&[])?)
 }
 
 fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), DiskError> {
@@ -261,7 +364,8 @@ fn notes_sqlite(notes: &[Note]) -> Result<Vec<u8>, DiskError> {
             id INTEGER PRIMARY KEY,
             guid TEXT NOT NULL,
             mid INTEGER NOT NULL,
-            flds TEXT NOT NULL
+            flds TEXT NOT NULL,
+            seq INTEGER NOT NULL
         );
         CREATE TABLE cards (
             id INTEGER PRIMARY KEY,
@@ -287,12 +391,13 @@ fn notes_sqlite(notes: &[Note]) -> Result<Vec<u8>, DiskError> {
         let nid = (index as i64) + 1;
         let did = deck_id(&deck_names, note.deck.as_str());
         conn.execute(
-            "INSERT INTO notes (id, guid, mid, flds) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO notes (id, guid, mid, flds, seq) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 nid,
                 note.guid.as_str(),
                 kind_of(&note.body).id,
-                flds_of(&note.body)
+                flds_of(&note.body),
+                note.seq
             ],
         )
         .map_err(DiskError::Sqlite)?;
@@ -477,31 +582,6 @@ struct DeckFile {
 enum StoredDelivery {
     Inherit,
     Override { start: i64, end: i64, gap: i64 },
-}
-
-fn ensure_decks(dir: &Path, notes: &[Note]) -> Result<(), DiskError> {
-    let path = dir.join("decks.json");
-    let mut decks = if path.is_file() {
-        parse_decks(&fs::read_to_string(&path).map_err(DiskError::Io)?)?
-    } else {
-        Vec::new()
-    };
-    let mut added = false;
-    for name in sorted_decks(notes) {
-        if decks.iter().any(|deck| deck.name == name) {
-            continue;
-        }
-        decks.push(DeckFile {
-            name,
-            delivery: StoredDelivery::Inherit,
-        });
-        added = true;
-    }
-    if path.is_file() && !added {
-        return Ok(());
-    }
-    fs::write(&path, render_decks(&decks)).map_err(DiskError::Io)?;
-    Ok(())
 }
 
 fn parse_decks(text: &str) -> Result<Vec<DeckFile>, DiskError> {
@@ -709,7 +789,43 @@ mod tests {
 
     use crate::NoteBody;
     use crate::accept_apkg;
-    use crate::accept_text;
+
+    fn notes_of(text: &str) -> Vec<crate::Note> {
+        let mut library = crate::Library::new();
+        crate::apply_text(&mut library, text).unwrap();
+        library.notes().to_vec()
+    }
+
+    #[test]
+    fn seq_survives_a_guid_sorted_rewrite() {
+        let dir = temp_dir();
+        let root = super::open_root(&dir, "seq").unwrap();
+        let text = "\
+#separator:Tab
+#notetype:Basic
+#deck:D
+#columns:Front\tBack\tguid
+#guid column:3
+b\tback\tbbbbbbbbbbbbbbbb
+a\tback\taaaaaaaaaaaaaaaa
+";
+        super::import_text(&root, text).unwrap();
+        let bytes = fs::read(root.dir.join("collection.anki21")).unwrap();
+        let notes = crate::format::notes_from_collection(&bytes)
+            .unwrap()
+            .notes;
+        let a = notes
+            .iter()
+            .find(|note| note.guid.as_str() == "aaaaaaaaaaaaaaaa")
+            .unwrap();
+        let b = notes
+            .iter()
+            .find(|note| note.guid.as_str() == "bbbbbbbbbbbbbbbb")
+            .unwrap();
+        assert_eq!(b.seq, 1);
+        assert_eq!(a.seq, 2);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn roundtrip_basic() {
@@ -717,10 +833,10 @@ mod tests {
         let root = super::open_root(&dir, "basic").unwrap();
         super::import_text(&root, include_str!("../fixtures/basic.txt")).unwrap();
 
-        let exported = accept_text(&super::export_text(&root).unwrap()).unwrap();
-        let fixture = accept_text(include_str!("../fixtures/basic.txt")).unwrap();
-        assert_eq!(exported.notes, fixture.notes);
-        let note = &exported.notes[0];
+        let exported = notes_of(&super::export_text(&root).unwrap());
+        let fixture = notes_of(include_str!("../fixtures/basic.txt"));
+        assert_eq!(exported, fixture);
+        let note = &exported[0];
         assert_eq!(note.guid.as_str(), "abc123XYZ0");
         assert_eq!(note.deck.as_str(), "Spanish::Verbs");
         match &note.body {
@@ -733,9 +849,29 @@ mod tests {
 
         let bytes = super::export_apkg(&root).unwrap();
         let from_apkg = accept_apkg(&bytes).unwrap();
-        assert_eq!(from_apkg.notes, fixture.notes);
+        assert_eq!(from_apkg.notes, fixture);
         assert_eq!(zip_names(&bytes), vec!["collection.anki21".to_string()]);
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_deck_rename_restores_the_note_collection() {
+        let dir = temp_dir();
+        let root = super::open_root(&dir, "basic").unwrap();
+        super::import_text(&root, include_str!("../fixtures/basic.txt")).unwrap();
+        let notes = fs::read(root.dir.join("collection.anki21")).unwrap();
+        let decks = fs::read(root.dir.join("decks.json")).unwrap();
+        fs::create_dir(root.dir.join("decks.json.bak")).unwrap();
+        fs::write(root.dir.join("decks.json.bak").join("blocked"), b"x").unwrap();
+        let err = super::publish_library(
+            &root,
+            &notes_of(include_str!("../fixtures/basic.txt")),
+            "[]",
+        );
+        assert!(err.is_err());
+        assert_eq!(fs::read(root.dir.join("collection.anki21")).unwrap(), notes);
+        assert_eq!(fs::read(root.dir.join("decks.json")).unwrap(), decks);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -748,8 +884,8 @@ mod tests {
         let exported = super::export_text(&root).unwrap();
         assert!(exported.contains("\\n"));
         assert!(!exported.contains("\n- hi"));
-        let notes = accept_text(&exported).unwrap();
-        match &notes.notes[0].body {
+        let notes = notes_of(&exported);
+        match &notes[0].body {
             NoteBody::Basic { back, .. } => assert_eq!(back, "# Greetings\n\n- hi"),
             other => panic!("{other:?}"),
         }
@@ -786,8 +922,8 @@ mod tests {
 
         fs::write(root.dir.join("collection.anki21.tmp"), b"garbage").unwrap();
         super::import_text(&root, text).unwrap();
-        let exported = accept_text(&super::export_text(&root).unwrap()).unwrap();
-        match &exported.notes[0].body {
+        let exported = notes_of(&super::export_text(&root).unwrap());
+        match &exported[0].body {
             NoteBody::Basic { front, back } => {
                 assert_eq!(front, "hablar");
                 assert_eq!(back, "to speak");

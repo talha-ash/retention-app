@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
-use retention_popup::{Library, NoteBody, accept_text, apply_text};
+use retention_popup::{Library, NoteBody, apply_text};
 
 const STATE: &str = "target/apply-state.txt";
 
@@ -50,12 +50,13 @@ fn main() -> ExitCode {
 
 fn load() -> Result<Library, String> {
     if !Path::new(STATE).exists() {
-        let import =
-            accept_text(include_str!("../fixtures/basic.txt")).map_err(|err| err.to_string())?;
         let mut library = Library::new();
-        let Some(note) = import.notes.into_iter().next() else {
+        apply_text(&mut library, include_str!("../fixtures/basic.txt"))
+            .map_err(|err| err.to_string())?;
+        let Some(note) = library.notes().first().cloned() else {
             return Err("basic fixture has no note".to_string());
         };
+        let mut library = Library::new();
         library.insert(note, Some("2026-11-20"));
         return Ok(library);
     }
@@ -72,11 +73,12 @@ fn load() -> Result<Library, String> {
             dues.insert(guid.to_string(), due.to_string());
         }
     }
-    let import = accept_text(&text).map_err(|err| err.to_string())?;
+    let mut parsed = Library::new();
+    apply_text(&mut parsed, &text).map_err(|err| err.to_string())?;
     let mut library = Library::new();
-    for note in import.notes {
+    for note in parsed.notes() {
         let due = dues.get(note.guid.as_str()).map(String::as_str);
-        library.insert(note, due);
+        library.insert(note.clone(), due);
     }
     Ok(library)
 }

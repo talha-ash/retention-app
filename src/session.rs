@@ -72,6 +72,14 @@ impl Window {
     pub const fn contains(self, minute: Minute) -> bool {
         minute.0 >= self.start && minute.0 < self.end
     }
+
+    pub const fn start(self) -> i32 {
+        self.start
+    }
+
+    pub const fn end(self) -> i32 {
+        self.end
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -184,6 +192,14 @@ fn distinct_cards(cards: &[Card]) -> bool {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedCard {
+    pub deck: String,
+    pub guid: String,
+    pub ord: i64,
+    pub due_unix: i64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
     decks: Vec<Deck>,
@@ -236,8 +252,38 @@ impl Session {
         })
     }
 
+    /// Puts `(guid, ord)` on the deck so the first grade can land. The due time is the scheduled one.
     #[must_use]
-    pub fn answer(&mut self, deck: &DeckName, guid: &Guid, ord: CardOrd, review: Review) -> bool {
+    pub fn ensure_card(
+        &mut self,
+        deck: &DeckName,
+        guid: &Guid,
+        ord: CardOrd,
+        due: Unix,
+    ) -> bool {
+        let Some(deck) = self.decks.iter_mut().find(|item| &item.name == deck) else {
+            return false;
+        };
+        if deck
+            .cards
+            .iter()
+            .any(|card| &card.guid == guid && card.ord == ord)
+        {
+            return true;
+        }
+        deck.cards.push(Card::new(guid.clone(), ord, due));
+        true
+    }
+
+    #[must_use]
+    pub fn answer(
+        &mut self,
+        deck: &DeckName,
+        guid: &Guid,
+        ord: CardOrd,
+        review: Review,
+        move_gap: bool,
+    ) -> bool {
         let Some(index) = self.decks.iter().position(|item| &item.name == deck) else {
             return false;
         };
@@ -252,8 +298,57 @@ impl Session {
         let card = &mut self.decks[index].cards[card_at];
         card.due_unix = review.due_unix;
         card.last_grade = Some(review.grade);
-        self.decks[index].next_allowed = next_allowed;
+        if move_gap {
+            self.decks[index].next_allowed = next_allowed;
+        }
         true
+    }
+
+    #[must_use]
+    pub fn set_due_unix(
+        &mut self,
+        deck: &DeckName,
+        guid: &Guid,
+        ord: CardOrd,
+        due: Unix,
+    ) -> bool {
+        let Some(index) = self.decks.iter().position(|item| &item.name == deck) else {
+            return false;
+        };
+        let Some(card) = self.decks[index]
+            .cards
+            .iter_mut()
+            .find(|card| &card.guid == guid && card.ord == ord)
+        else {
+            return false;
+        };
+        card.due_unix = due;
+        true
+    }
+
+    pub fn arm_gaps(&mut self, decks: &[DeckName], now: Unix) {
+        for name in decks {
+            let Some(index) = self.decks.iter().position(|item| &item.name == name) else {
+                continue;
+            };
+            let gap = self.decks[index].gap;
+            self.decks[index].next_allowed = now.saturating_add(gap);
+        }
+    }
+
+    pub fn list(&self) -> Vec<ListedCard> {
+        let mut cards = Vec::new();
+        for deck in &self.decks {
+            for card in &deck.cards {
+                cards.push(ListedCard {
+                    deck: deck.name.as_str().to_string(),
+                    guid: card.guid.as_str().to_string(),
+                    ord: card.ord.get(),
+                    due_unix: card.due_unix.get(),
+                });
+            }
+        }
+        cards
     }
 
     pub fn next_allowed(&self, deck: &DeckName) -> Option<Unix> {
@@ -365,6 +460,7 @@ mod tests {
                     now: Unix::new(NOW),
                     due_unix: Unix::new(NOW + 3),
                 },
+                true,
             );
             assert!(applied);
             assert_eq!(
@@ -454,6 +550,7 @@ mod tests {
                 now: Unix::new(NOW),
                 due_unix: Unix::new(NOW + 3),
             },
+            true,
         ));
         let hidden_at = NOW + 3;
         assert!(
@@ -522,5 +619,41 @@ mod tests {
         .expect("two cards of one note");
         let same_name = deck_with("focus", "else", 0, 5, 0);
         assert!(Session::new(vec![two_ords, same_name]).is_none());
+    }
+
+    #[test]
+    fn queue_answers_leave_the_gap_until_arm_gaps() {
+        let focus = named("focus");
+        let other = named("other");
+        let mut session = Session::new(vec![
+            deck_with("focus", "card", 0, 45, 0),
+            deck_with("other", "else", 0, 90, 0),
+        ])
+        .expect("session");
+        let review = |due| Review {
+            grade: Grade::Good,
+            now: Unix::new(NOW),
+            due_unix: Unix::new(due),
+        };
+        assert!(session.answer(&focus, &guid("card"), ord(0), review(NOW + 3), false));
+        assert!(session.answer(&other, &guid("else"), ord(0), review(NOW + 4), false));
+        assert_eq!(session.next_allowed(&focus), Some(Unix::new(0)));
+        assert_eq!(session.next_allowed(&other), Some(Unix::new(0)));
+        session.arm_gaps(&[focus.clone(), other.clone()], Unix::new(NOW));
+        assert_eq!(session.next_allowed(&focus), Some(Unix::new(NOW + 45)));
+        assert_eq!(session.next_allowed(&other), Some(Unix::new(NOW + 90)));
+        assert_eq!(
+            session.last_grade(&focus, &guid("card"), ord(0)),
+            Some(Grade::Good)
+        );
+        assert!(session.set_due_unix(&focus, &guid("card"), ord(0), Unix::new(NOW + 86_400)));
+        assert_eq!(
+            session.last_grade(&focus, &guid("card"), ord(0)),
+            Some(Grade::Good)
+        );
+        assert_eq!(
+            session.due_unix(&focus, &guid("card"), ord(0)),
+            Some(Unix::new(NOW + 86_400))
+        );
     }
 }

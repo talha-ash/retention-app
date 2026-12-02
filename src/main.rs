@@ -5,6 +5,7 @@ mod editor;
 mod host;
 mod library;
 mod markdown;
+mod pause;
 mod review;
 mod session;
 mod tray;
@@ -172,7 +173,16 @@ enum Message {
     EndDown,
     GapUp,
     GapDown,
-    Import(String),
+    Import,
+    FilesPicked(Result<Vec<PathBuf>, String>),
+    FormSeparator(usize, char),
+    FormKind(usize, Option<retention_popup::NoteKind>),
+    FormDeck(usize, String),
+    FormColumns(usize, String),
+    FormRow1(usize),
+    FormDuplicate(usize, retention_popup::Duplicate),
+    ConfirmImport,
+    CancelImport,
     Export,
     Libraries,
     Settings,
@@ -207,6 +217,8 @@ impl App {
         if let Some(id) = &chosen {
             editor.open_saved(id);
         }
+        let tray = tray::TrayHandle::start();
+        tray.set_face(review.tray_face());
         Self {
             offset: startup_offset(),
             review,
@@ -214,7 +226,7 @@ impl App {
             editor,
             desk: desk::Desk::absent(),
             popup_id: None,
-            tray: tray::TrayHandle::start(),
+            tray,
         }
     }
 
@@ -234,7 +246,13 @@ impl App {
                 self.review.set_corner(corner);
                 Task::none()
             }
-            Message::Tick => self.open_due(),
+            Message::Tick => {
+                if self.review.blocks_corner() {
+                    self.on_tick()
+                } else {
+                    self.open_due()
+                }
+            },
             Message::ShowAnswer => {
                 let _ = self.review.reveal();
                 Task::none()
@@ -286,9 +304,55 @@ impl App {
                 self.editor.nudge(editor::Step::Gap, false);
                 Task::none()
             }
-            Message::Import(name) => {
-                let follow = self.editor.import(&name);
-                self.follow(follow)
+            Message::Import => Task::perform(choose_files(), Message::FilesPicked),
+            Message::FilesPicked(Ok(paths)) => {
+                self.editor.offer_files(paths);
+                Task::none()
+            }
+            Message::FilesPicked(Err(reason)) => {
+                self.editor.set_status(reason);
+                Task::none()
+            }
+            Message::FormSeparator(index, separator) => {
+                self.editor.set_separator(index, separator);
+                Task::none()
+            }
+            Message::FormKind(index, kind) => {
+                self.editor.set_kind(index, kind);
+                Task::none()
+            }
+            Message::FormDeck(index, deck) => {
+                self.editor.set_deck(index, deck);
+                Task::none()
+            }
+            Message::FormColumns(index, columns) => {
+                self.editor.set_columns(index, columns);
+                Task::none()
+            }
+            Message::FormRow1(index) => {
+                self.editor.toggle_row1(index);
+                Task::none()
+            }
+            Message::FormDuplicate(index, duplicate) => {
+                self.editor.set_duplicate(index, duplicate);
+                Task::none()
+            }
+            Message::ConfirmImport => {
+                let follow = self.editor.confirm_import();
+                let task = self.follow(follow);
+                if follow == editor::Follow::Reload {
+                    let today = self.shown_today();
+                    let had = self.editor.status().to_string();
+                    self.editor.set_status(format!(
+                        "{had}\n{} new cards can show today",
+                        today.can_show
+                    ));
+                }
+                task
+            }
+            Message::CancelImport => {
+                self.editor.cancel_import();
+                Task::none()
             }
             Message::Export => {
                 let follow = self.editor.export();
@@ -339,6 +403,26 @@ impl App {
             Message::Background => self.apply_desk(desk::DeskInput::Background),
             Message::Tray(tray::TrayEvent::Open) => self.apply_desk(desk::DeskInput::Foreground),
             Message::Tray(tray::TrayEvent::Quit) => iced::exit(),
+            Message::Tray(tray::TrayEvent::Pause) => {
+                let now = unix_now();
+                let act = self.review.pause(now);
+                self.sync_pause(act, now)
+            }
+            Message::Tray(tray::TrayEvent::Resume) => {
+                let now = unix_now();
+                let act = self.review.resume(now);
+                self.sync_pause(act, now)
+            }
+            Message::Tray(tray::TrayEvent::ReviewNow) => {
+                let now = unix_now();
+                let act = self.review.review_now(now);
+                self.sync_pause(act, now)
+            }
+            Message::Tray(tray::TrayEvent::ShowTomorrow) => {
+                let now = unix_now();
+                let act = self.review.show_tomorrow(now);
+                self.sync_pause(act, now)
+            }
             Message::CloseRequested(id) => {
                 if self.popup_id == Some(id) {
                     self.dismiss()
@@ -380,12 +464,27 @@ impl App {
     }
 
     fn grade(&mut self, grade: retention_popup::Grade) -> Task<Message> {
-        let saved = self.review.grade(grade, unix_now());
-        self.after_save(saved)
+        let queue = self.review.draining();
+        let now = unix_now();
+        let saved = self.review.grade(grade, now);
+        self.finish_saved(queue, saved, now)
     }
 
     fn commit_review(&mut self) -> Task<Message> {
-        let saved = self.review.commit(unix_now());
+        let queue = self.review.draining();
+        let now = unix_now();
+        let saved = self.review.commit(now);
+        self.finish_saved(queue, saved, now)
+    }
+
+    fn finish_saved(&mut self, queue: bool, saved: review::Save, now: i64) -> Task<Message> {
+        if queue {
+            if saved != review::Save::Done {
+                return Task::none();
+            }
+            let act = self.review.advance_queue(now);
+            return self.sync_pause(act, now);
+        }
         self.after_save(saved)
     }
 
@@ -401,11 +500,33 @@ impl App {
         self.close_popup()
     }
 
+    fn on_tick(&mut self) -> Task<Message> {
+        match self.review.on_tick(unix_now(), self.offset) {
+            review::TickGate::Leave => Task::none(),
+            review::TickGate::Close => self.close_popup(),
+            review::TickGate::Show => self.ensure_popup(),
+        }
+    }
+
     fn open_due(&mut self) -> Task<Message> {
         match self.review.tick(unix_now(), self.offset) {
             review::Tick::Wait => self.close_popup(),
             review::Tick::Open(_) | review::Tick::Hold(_) => self.ensure_popup(),
         }
+    }
+
+    fn sync_pause(&mut self, act: review::Act, now: i64) -> Task<Message> {
+        self.tray.set_face(self.review.tray_face());
+        if act.log {
+            eprintln!("{}", self.review.pause_log(now));
+        }
+        if act.open_corner {
+            return self.ensure_popup();
+        }
+        if act.close_corner {
+            return self.close_popup();
+        }
+        Task::none()
     }
 
     fn ensure_popup(&mut self) -> Task<Message> {
@@ -640,7 +761,7 @@ impl App {
                 "Use the library schedule, or set times for this deck only."
             }
             editor::Place::Inside(editor::Focus::Notes) => {
-                "Put a .txt, .tsv, or .apkg file in the inbox, then choose it here."
+                "Choose one or more .apkg, .csv, .txt, or .tsv files."
             }
             editor::Place::Settings => "Due cards open in this corner.",
         }
@@ -707,20 +828,204 @@ impl App {
         if self.editor.catalog().open_id().is_none() {
             return text("Choose a library first.").size(14).color(MUTED).into();
         }
+        let today = self.shown_today();
         let mut list = Column::new().spacing(8).width(Length::Fill);
-        let inbox = self.editor.catalog().inbox();
-        if inbox.is_empty() {
-            list = list.push(
-                text("Nothing is waiting in the inbox.")
-                    .size(14)
-                    .color(MUTED),
-            );
+        list = list.push(
+            text(format!(
+                "{} of {} new cards shown today",
+                today.count, today.ceiling
+            ))
+            .size(14)
+            .color(FG),
+        );
+        list = list.push(text(format!("{} waiting", today.waiting)).size(14).color(MUTED));
+        if today.unreadable {
+            list = list.push(text("New-card count could not be read.").size(14).color(ACCENT));
         }
-        for name in inbox {
-            list = list.push(wide(format!("Add {name}"), Message::Import(name)));
-        }
+        list = list.push(wide("Import", Message::Import));
         list = list.push(wide("Export notes", Message::Export));
+        if let Some(draft) = self.editor.draft() {
+            list = list.push(self.import_draft(draft));
+        }
         list.into()
+    }
+
+    fn shown_today(&self) -> review::Today {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        self.review.today(now, self.offset)
+    }
+
+    fn import_draft<'a>(&'a self, draft: &'a editor::ImportDraft) -> Element<'a, Message> {
+        let mut body = Column::new().spacing(10).width(Length::Fill);
+        for (index, path) in draft.paths.iter().enumerate() {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("file");
+            body = body.push(text(name).size(16).color(FG));
+            if draft.ask.get(index).copied().unwrap_or(false) {
+                if let Some(form) = draft.forms.get(index) {
+                    body = body.push(self.sheet_form(index, form));
+                }
+            }
+            if let Some(face) = draft.faces.get(index).filter(|face| !face.is_empty()) {
+                body = body.push(text(face).size(14).color(MUTED));
+            }
+        }
+        match &draft.plan {
+            Ok(plan) => {
+                for file in &plan.files {
+                    body = body.push(
+                        text(format!(
+                            "{}: {} added, {} updated, {} skipped",
+                            file.name, file.added, file.updated, file.skipped
+                        ))
+                        .size(14)
+                        .color(FG),
+                    );
+                    for reason in &file.detail {
+                        body = body.push(text(format!("{}: {reason}", file.name)).size(13).color(MUTED));
+                    }
+                    for deck in &file.silent {
+                        body = body.push(
+                            text(format!("{deck}: its new cards will not show"))
+                                .size(13)
+                                .color(MUTED),
+                        );
+                    }
+                    for record in &file.records {
+                        body = body.push(text(record.place.clone()).size(14).color(FG));
+                        if !record.hours.is_empty() {
+                            body = body.push(
+                                text(format!("{} uses {}", record.deck, record.hours))
+                                    .size(13)
+                                    .color(MUTED),
+                            );
+                        }
+                    }
+                }
+                if plan.can_confirm {
+                    body = body.push(wide("Confirm", Message::ConfirmImport));
+                }
+            }
+            Err(reason) => {
+                body = body.push(text(reason).size(14).color(ACCENT));
+            }
+        }
+        body.push(wide("Cancel", Message::CancelImport)).into()
+    }
+
+    fn sheet_form<'a>(
+        &'a self,
+        index: usize,
+        form: &'a retention_popup::SheetForm,
+    ) -> Element<'a, Message> {
+        let columns = form
+            .columns
+            .as_ref()
+            .map(|names| names.join(", "))
+            .unwrap_or_default();
+        let deck = form.deck.clone().unwrap_or_default();
+        let mut kinds = row![
+            chip("From the file", form.notetype.is_none(), Message::FormKind(index, None)),
+            chip(
+                "Basic",
+                form.notetype == Some(retention_popup::NoteKind::Basic),
+                Message::FormKind(index, Some(retention_popup::NoteKind::Basic)),
+            ),
+            chip(
+                "Reversed",
+                form.notetype == Some(retention_popup::NoteKind::Reversed),
+                Message::FormKind(index, Some(retention_popup::NoteKind::Reversed)),
+            ),
+        ]
+        .spacing(8);
+        kinds = kinds.push(chip(
+            "Cloze",
+            form.notetype == Some(retention_popup::NoteKind::Cloze),
+            Message::FormKind(index, Some(retention_popup::NoteKind::Cloze)),
+        ));
+        kinds = kinds.push(chip(
+            "Choice",
+            form.notetype == Some(retention_popup::NoteKind::Choice),
+            Message::FormKind(index, Some(retention_popup::NoteKind::Choice)),
+        ));
+        let mut decks = Row::new().spacing(8);
+        for name in self.editor.catalog().decks() {
+            let picked = form.deck.as_deref() == Some(name.name.as_str());
+            decks = decks.push(chip(
+                name.name.as_str(),
+                picked,
+                Message::FormDeck(index, name.name.clone()),
+            ));
+        }
+        column![
+            row![
+                chip("Tab", form.separator == Some('\t'), Message::FormSeparator(index, '\t')),
+                chip("Comma", form.separator == Some(','), Message::FormSeparator(index, ',')),
+                chip(
+                    "Semicolon",
+                    form.separator == Some(';'),
+                    Message::FormSeparator(index, ';'),
+                ),
+            ]
+            .spacing(8),
+            kinds,
+            decks,
+            text_input("New deck", &deck)
+                .on_input(move |value| Message::FormDeck(index, value))
+                .padding(10)
+                .size(14)
+                .width(Length::Fill),
+            text_input("Front, Back", &columns)
+                .on_input(move |value| Message::FormColumns(index, value))
+                .padding(10)
+                .size(14)
+                .width(Length::Fill),
+            marked(
+                "Row 1 names the columns",
+                form.row1_names,
+                Message::FormRow1(index),
+            ),
+            row![
+                chip(
+                    "Update within the note type",
+                    form.duplicate == retention_popup::Duplicate::Update { same_deck: false },
+                    Message::FormDuplicate(
+                        index,
+                        retention_popup::Duplicate::Update { same_deck: false },
+                    ),
+                ),
+                chip(
+                    "Update within the note type and deck",
+                    form.duplicate == retention_popup::Duplicate::Update { same_deck: true },
+                    Message::FormDuplicate(
+                        index,
+                        retention_popup::Duplicate::Update { same_deck: true },
+                    ),
+                ),
+            ]
+            .spacing(8),
+            row![
+                chip(
+                    "Skip",
+                    form.duplicate == retention_popup::Duplicate::Skip,
+                    Message::FormDuplicate(index, retention_popup::Duplicate::Skip),
+                ),
+                chip(
+                    "Add as new",
+                    form.duplicate == retention_popup::Duplicate::AddNew,
+                    Message::FormDuplicate(index, retention_popup::Duplicate::AddNew),
+                ),
+            ]
+            .spacing(8),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .into()
     }
 
     fn settings_page(&self) -> Element<'_, Message> {
@@ -1114,9 +1419,85 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+async fn choose_files() -> Result<Vec<PathBuf>, String> {
+    let request = ashpd::desktop::file_chooser::SelectedFiles::open_file()
+        .title("Import")
+        .multiple(true)
+        .modal(false)
+        .filter(
+            ashpd::desktop::file_chooser::FileFilter::new("Notes")
+                .glob("*.apkg")
+                .glob("*.csv")
+                .glob("*.txt")
+                .glob("*.tsv"),
+        );
+    let sent = request.send().await.map_err(|err| err.to_string())?;
+    let files = match sent.response() {
+        Ok(files) => files,
+        Err(err) if portal_dismissed(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(err.to_string()),
+    };
+    let mut paths = Vec::new();
+    for uri in files.uris() {
+        paths.push(path_from_uri(uri)?);
+    }
+    Ok(paths)
+}
+
+fn portal_dismissed(err: &ashpd::Error) -> bool {
+    matches!(err, ashpd::Error::Portal(ashpd::PortalError::Cancelled(_)))
+        || err.to_string().to_ascii_lowercase().contains("cancelled")
+}
+
+fn path_from_uri(uri: &ashpd::Uri) -> Result<PathBuf, String> {
+    let text = uri.as_str();
+    let rest = text
+        .strip_prefix("file:")
+        .ok_or_else(|| format!("{text} is not a file"))?;
+    let rest = rest
+        .strip_prefix("//localhost")
+        .or_else(|| rest.strip_prefix("//"))
+        .unwrap_or(rest);
+    let decoded = percent_decode(rest);
+    if decoded.is_empty() {
+        return Err(format!("{text} has no path"));
+    }
+    Ok(PathBuf::from(decoded))
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_uri_becomes_a_path() {
+        let plain = ashpd::Uri::parse("file:///home/x/notes.csv").unwrap();
+        assert_eq!(path_from_uri(&plain).unwrap(), PathBuf::from("/home/x/notes.csv"));
+        let spaced = ashpd::Uri::parse("file://localhost/home/x/my%20notes.txt").unwrap();
+        assert_eq!(
+            path_from_uri(&spaced).unwrap(),
+            PathBuf::from("/home/x/my notes.txt")
+        );
+    }
 
     #[test]
     fn offset_and_local_minute() {
