@@ -1,6 +1,6 @@
 //! The library screen. The saved rows stay in `Catalog`. This owns the unsaved draft.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::library::{self, Catalog};
 
@@ -75,6 +75,15 @@ pub enum Follow {
     ReloadAndClose,
 }
 
+pub struct ImportDraft {
+    pub paths: Vec<PathBuf>,
+    pub sheets: Vec<bool>,
+    pub ask: Vec<bool>,
+    pub forms: Vec<retention_popup::SheetForm>,
+    pub plan: Result<library::ImportPlan, String>,
+    pub faces: Vec<String>,
+}
+
 pub struct Editor {
     catalog: Catalog,
     selected: Option<String>,
@@ -83,6 +92,7 @@ pub struct Editor {
     place: Place,
     name: String,
     pending: Option<Pending>,
+    draft: Option<ImportDraft>,
 }
 
 impl Editor {
@@ -99,6 +109,7 @@ impl Editor {
             place: Place::Libraries,
             name: String::new(),
             pending: None,
+            draft: None,
         }
     }
 
@@ -203,11 +214,13 @@ impl Editor {
     pub fn libraries(&mut self) {
         self.place = Place::Libraries;
         self.pending = None;
+        self.status.clear();
     }
 
     pub fn settings(&mut self) {
         self.place = Place::Settings;
         self.pending = None;
+        self.status.clear();
     }
 
     pub fn notes(&mut self) {
@@ -297,14 +310,149 @@ impl Editor {
         Follow::Stay
     }
 
-    pub fn import(&mut self, name: &str) -> Follow {
-        let imported = self.catalog.import_inbox(name);
-        self.accept(imported)
+    pub fn draft(&self) -> Option<&ImportDraft> {
+        self.draft.as_ref()
+    }
+
+    pub fn offer_files(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut forms = Vec::new();
+        let mut sheets = Vec::new();
+        let mut ask = Vec::new();
+        for path in &paths {
+            let sheet = path.extension().and_then(|ext| ext.to_str()) != Some("apkg");
+            sheets.push(sheet);
+            let (form, needs) = if sheet {
+                named_form(path)
+            } else {
+                (blank_form(), false)
+            };
+            forms.push(form);
+            ask.push(needs);
+        }
+        self.draft = Some(ImportDraft {
+            paths,
+            sheets,
+            ask,
+            forms,
+            plan: Ok(library::ImportPlan {
+                files: Vec::new(),
+                notes: Vec::new(),
+                decks_json: String::new(),
+                can_confirm: false,
+            }),
+            faces: Vec::new(),
+        });
+        self.replan();
+    }
+
+    pub fn set_separator(&mut self, index: usize, separator: char) {
+        if let Some(form) = self.form_mut(index) {
+            form.separator = Some(separator);
+        }
+        self.replan();
+    }
+
+    pub fn set_kind(&mut self, index: usize, kind: Option<retention_popup::NoteKind>) {
+        if let Some(form) = self.form_mut(index) {
+            form.notetype = kind;
+        }
+        self.replan();
+    }
+
+    pub fn set_deck(&mut self, index: usize, deck: String) {
+        if let Some(form) = self.form_mut(index) {
+            let trimmed = deck.trim().to_string();
+            form.deck = if trimmed.is_empty() { None } else { Some(trimmed) };
+        }
+        self.replan();
+    }
+
+    pub fn set_columns(&mut self, index: usize, text: String) {
+        if let Some(form) = self.form_mut(index) {
+            let columns: Vec<String> = text
+                .split(',')
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect();
+            form.columns = if columns.is_empty() { None } else { Some(columns) };
+        }
+        self.replan();
+    }
+
+    pub fn toggle_row1(&mut self, index: usize) {
+        if let Some(form) = self.form_mut(index) {
+            form.row1_names = !form.row1_names;
+        }
+        self.replan();
+    }
+
+    pub fn set_duplicate(&mut self, index: usize, duplicate: retention_popup::Duplicate) {
+        if let Some(form) = self.form_mut(index) {
+            form.duplicate = duplicate;
+        }
+        self.replan();
+    }
+
+    pub fn cancel_import(&mut self) {
+        self.draft = None;
+    }
+
+    pub fn confirm_import(&mut self) -> Follow {
+        let plan = {
+            let Some(draft) = self.draft.as_ref() else {
+                return Follow::Stay;
+            };
+            let Ok(plan) = draft.plan.clone() else {
+                return Follow::Stay;
+            };
+            if !plan.can_confirm {
+                return Follow::Stay;
+            }
+            plan
+        };
+        match self.catalog.commit_import(&plan) {
+            Ok(()) => {
+                self.status = result_text(&plan);
+                self.draft = None;
+                Follow::Reload
+            }
+            Err(err) => {
+                self.status = err;
+                Follow::Stay
+            }
+        }
     }
 
     pub fn export(&mut self) -> Follow {
-        let exported = self.catalog.export_notes().map(|_| ());
-        self.accept(exported)
+        match self.catalog.export_notes() {
+            Ok(path) => {
+                self.status = path.display().to_string();
+                Follow::Stay
+            }
+            Err(err) => self.fail(err),
+        }
+    }
+
+    fn form_mut(&mut self, index: usize) -> Option<&mut retention_popup::SheetForm> {
+        self.draft.as_mut()?.forms.get_mut(index)
+    }
+
+    fn replan(&mut self) {
+        let Some(draft) = self.draft.as_ref() else {
+            return;
+        };
+        let paths = draft.paths.clone();
+        let forms = draft.forms.clone();
+        let plan = self.catalog.plan_import(&paths, &forms);
+        let faces = preview_faces(&paths, &forms);
+        let Some(draft) = self.draft.as_mut() else {
+            return;
+        };
+        draft.plan = plan;
+        draft.faces = faces;
     }
 
     pub fn ask_delete(&mut self) {
@@ -368,6 +516,172 @@ impl Editor {
 
 fn slide(value: i64, step: i64, low: i64, high: i64) -> i64 {
     value.saturating_add(step).clamp(low, high)
+}
+
+fn blank_form() -> retention_popup::SheetForm {
+    retention_popup::SheetForm {
+        separator: None,
+        notetype: None,
+        deck: None,
+        columns: None,
+        row1_names: false,
+        duplicate: retention_popup::Duplicate::Update { same_deck: false },
+    }
+}
+
+fn named_form(path: &Path) -> (retention_popup::SheetForm, bool) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (blank_form(), true);
+    };
+    let Ok(file) = retention_popup::accept_text(&text) else {
+        return (blank_form(), true);
+    };
+    let ready = file.separator_named
+        && file.notetype.is_some()
+        && file.deck.is_some()
+        && file.columns.is_some();
+    (retention_popup::SheetForm::from_file(&file), !ready)
+}
+
+fn result_text(plan: &library::ImportPlan) -> String {
+    let mut lines = Vec::new();
+    for file in &plan.files {
+        lines.push(format!(
+            "{}: {} added, {} updated, {} skipped",
+            file.name, file.added, file.updated, file.skipped
+        ));
+        if file.refused {
+            lines.push(format!("{} refused", file.name));
+        }
+        for reason in &file.detail {
+            lines.push(format!("{}: {reason}", file.name));
+        }
+        for deck in &file.created {
+            lines.push(format!("created {deck}"));
+        }
+        for deck in &file.silent {
+            lines.push(format!("{deck}: its new cards will not show"));
+        }
+        for record in &file.records {
+            lines.push(format!("{}: {}", file.name, record.place));
+            if !record.hours.is_empty() {
+                lines.push(format!("{} uses {}", record.deck, record.hours));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn preview_faces(paths: &[PathBuf], forms: &[retention_popup::SheetForm]) -> Vec<String> {
+    paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            if path.extension().and_then(|ext| ext.to_str()) == Some("apkg") {
+                return "Package notes keep the deck named in the file.".to_string();
+            }
+            let Ok(text) = std::fs::read_to_string(path) else {
+                return String::new();
+            };
+            let form = forms.get(index).cloned().unwrap_or_else(blank_form);
+            let Ok(file) = retention_popup::accept_sheet(
+                &text,
+                form.separator,
+                form.columns.clone(),
+                form.row1_names,
+            ) else {
+                return String::new();
+            };
+            face_preview(&file)
+        })
+        .collect()
+}
+
+fn face_preview(file: &retention_popup::TextFile) -> String {
+    let mut lines = Vec::new();
+    if let Some(columns) = &file.columns {
+        let unused: Vec<&str> = columns
+            .iter()
+            .map(String::as_str)
+            .filter(|name| {
+                !matches!(
+                    *name,
+                    "Front" | "Back" | "Text" | "Prompt" | "Choices" | "Correct" | "Explain" | "guid"
+                )
+            })
+            .collect();
+        if !unused.is_empty() {
+            lines.push(format!("{} unused", unused.join(", ")));
+        }
+    }
+    for row in file.rows.iter().take(3) {
+        let cells = row
+            .fields
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect::<Vec<_>>()
+            .join("  ");
+        if !cells.is_empty() {
+            lines.push(cells);
+        }
+        if let Some(body) = &row.body {
+            lines.push(drawn_face(body));
+        }
+    }
+    lines.join("\n")
+}
+
+fn drawn_face(body: &retention_popup::NoteBody) -> String {
+    match body {
+        retention_popup::NoteBody::Basic { front, .. }
+        | retention_popup::NoteBody::Reversed { front, .. } => drawn(front),
+        retention_popup::NoteBody::Cloze { text } => format!("{}  one face", drawn(text)),
+        retention_popup::NoteBody::Choice {
+            prompt,
+            choices,
+            correct,
+            ..
+        } => {
+            let options = choices
+                .iter()
+                .map(|choice| {
+                    let mark = if correct.iter().any(|id| id.as_str() == choice.id.as_str()) {
+                        "*"
+                    } else {
+                        ""
+                    };
+                    format!("{mark}{}", choice.text)
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!(
+                "{}  {options}  Explain is stored and is not drawn",
+                drawn(prompt)
+            )
+        }
+    }
+}
+
+fn drawn(source: &str) -> String {
+    crate::markdown::blocks(source)
+        .into_iter()
+        .map(|block| {
+            let text = match block {
+                crate::markdown::Block::Heading { text, .. }
+                | crate::markdown::Block::Paragraph(text)
+                | crate::markdown::Block::Item(text) => text,
+            };
+            crate::markdown::marks(&text)
+                .into_iter()
+                .map(|mark| match mark {
+                    crate::markdown::Mark::Plain(text)
+                    | crate::markdown::Mark::Strong(text)
+                    | crate::markdown::Mark::Em(text) => text,
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn status_line(err: library::Error) -> &'static str {

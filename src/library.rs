@@ -1,4 +1,4 @@
-//! Roots, decks, and the inbox for the control card.
+//! Roots, decks, and one import batch for the control card.
 
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,36 @@ pub struct RootRules {
     pub end: i64,
     pub gap: i64,
     pub gap_seconds: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedRecord {
+    pub record: u32,
+    pub deck: String,
+    pub seq: u64,
+    pub hours: String,
+    pub place: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileReport {
+    pub name: String,
+    pub added: u32,
+    pub updated: u32,
+    pub skipped: u32,
+    pub refused: bool,
+    pub detail: Vec<String>,
+    pub created: Vec<String>,
+    pub silent: Vec<String>,
+    pub records: Vec<PlannedRecord>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportPlan {
+    pub files: Vec<FileReport>,
+    pub notes: Vec<retention_popup::Note>,
+    pub decks_json: String,
+    pub can_confirm: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,29 +91,6 @@ impl Catalog {
 
     pub fn decks(&self) -> &[DeckRow] {
         &self.decks
-    }
-
-    pub fn inbox(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        let Ok(entries) = std::fs::read_dir(self.data_dir.join("inbox")) else {
-            return names;
-        };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if !kind.is_file() {
-                continue;
-            }
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if name.ends_with(".txt") || name.ends_with(".tsv") || name.ends_with(".apkg") {
-                names.push(name);
-            }
-        }
-        names.sort();
-        names
     }
 
     pub fn create_root(&mut self) -> Result<String, Error> {
@@ -162,21 +169,127 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn import_inbox(&mut self, file_name: &str) -> Result<(), Error> {
-        if file_name.is_empty() || file_name.contains('/') || file_name.contains("..") {
-            return Err(Error::BadFileName);
+    pub fn plan_import(
+        &self,
+        paths: &[PathBuf],
+        forms: &[retention_popup::SheetForm],
+    ) -> Result<ImportPlan, String> {
+        let id = self.open.clone().ok_or_else(|| "Choose a library first.".to_string())?;
+        let mut total = 0u64;
+        for path in paths {
+            let len = std::fs::metadata(path)
+                .map_err(|err| format!("{}: {err}", path.display()))?
+                .len();
+            total = total.saturating_add(len);
         }
-        let id = self.open.clone().ok_or(Error::MissingRoot)?;
-        let path = self.data_dir.join("inbox").join(file_name);
-        let root = retention_popup::open_root(&self.data_dir, &id).map_err(|_| Error::Failed)?;
-        if file_name.ends_with(".apkg") {
-            let bytes = std::fs::read(&path).map_err(|_| Error::Failed)?;
-            retention_popup::import_apkg(&root, &bytes).map_err(|_| Error::Failed)?;
-        } else {
-            let text = std::fs::read_to_string(&path).map_err(|_| Error::Failed)?;
-            retention_popup::import_text(&root, &text).map_err(|_| Error::Failed)?;
+        if total > 32 * 1024 * 1024 {
+            return Err("The selected files are larger than 32 MiB".to_string());
         }
-        self.decks = read_decks(&self.data_dir.join("roots").join(id).join("decks.json"))?;
+        let root = retention_popup::open_root(&self.data_dir, &id).map_err(|err| err.to_string())?;
+        let mut library = retention_popup::Library::new();
+        for note in retention_popup::load_library_notes(&root).map_err(|err| err.to_string())? {
+            library.insert(note, None);
+        }
+        let rules = self.root_rules().map_err(|_| "Choose a library first.".to_string())?;
+        let mut known: Vec<String> = self.decks.iter().map(|deck| deck.name.clone()).collect();
+        let mut files = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let mut report = FileReport {
+                name: name.clone(),
+                added: 0,
+                updated: 0,
+                skipped: 0,
+                refused: false,
+                detail: Vec::new(),
+                created: Vec::new(),
+                silent: Vec::new(),
+                records: Vec::new(),
+            };
+            if path.extension().and_then(|ext| ext.to_str()) == Some("apkg") {
+                if retention_popup::package_over_limit(path).map_err(|err| err.to_string())? {
+                    return Err("The package collection is larger than 64 MiB".to_string());
+                }
+                let bytes = std::fs::read(path).map_err(|err| format!("{name}: {err}"))?;
+                let import =
+                    retention_popup::accept_apkg(&bytes).map_err(|err| format!("{name}: {err}"))?;
+                report.skipped = import.skipped;
+                for note in import.notes {
+                    match retention_popup::apply_notes(&mut library, note) {
+                        Ok(effect) => record_effect(
+                            &mut report,
+                            &mut known,
+                            &self.decks,
+                            &rules,
+                            effect,
+                        ),
+                        Err(err) => return Err(format!("{name}: {err}")),
+                    }
+                }
+            } else {
+                let bytes = std::fs::read(path).map_err(|err| format!("{name}: {err}"))?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| format!("{name} is not utf-8"))?;
+                let form = forms.get(index).cloned().unwrap_or(retention_popup::SheetForm {
+                    separator: None,
+                    notetype: None,
+                    deck: None,
+                    columns: None,
+                    row1_names: false,
+                    duplicate: retention_popup::Duplicate::Update { same_deck: false },
+                });
+                let sheet = retention_popup::accept_sheet(
+                    text,
+                    form.separator,
+                    form.columns.clone(),
+                    form.row1_names,
+                )
+                .map_err(|err| format!("{name}: {err}"))?;
+                report.skipped += sheet.skipped;
+                let rows = retention_popup::effects(&mut library, &sheet, &form)
+                    .map_err(|err| format!("{name}: {err}"))?;
+                for effect in rows {
+                    record_effect(&mut report, &mut known, &self.decks, &rules, effect);
+                }
+            }
+            files.push(report);
+        }
+        if library.notes().len() > 20_000 {
+            return Err("The library would have more than 20,000 notes".to_string());
+        }
+        let mut decks = self.decks.clone();
+        for name in &known {
+            if decks.iter().any(|deck| &deck.name == name) {
+                continue;
+            }
+            decks.push(DeckRow {
+                name: name.clone(),
+                delivery: DeliveryChoice::Inherit,
+            });
+        }
+        let can_confirm = files.iter().all(|file| !file.refused);
+        Ok(ImportPlan {
+            files,
+            notes: library.notes().to_vec(),
+            decks_json: render_decks(&decks),
+            can_confirm,
+        })
+    }
+
+    pub fn commit_import(&mut self, plan: &ImportPlan) -> Result<(), String> {
+        if !plan.can_confirm {
+            return Err("Confirm is off until the refused rows are left out.".to_string());
+        }
+        let id = self.open.clone().ok_or_else(|| "Choose a library first.".to_string())?;
+        let root = retention_popup::open_root(&self.data_dir, &id).map_err(|err| err.to_string())?;
+        retention_popup::publish_library(&root, &plan.notes, &plan.decks_json)
+            .map_err(|err| err.to_string())?;
+        self.decks = read_decks(&self.data_dir.join("roots").join(id).join("decks.json"))
+            .map_err(|_| "The deck list could not be read.".to_string())?;
         Ok(())
     }
 
@@ -415,6 +528,87 @@ fn fresh_deck_name(decks: &[DeckRow]) -> String {
     }
 }
 
+fn record_effect(
+    report: &mut FileReport,
+    known: &mut Vec<String>,
+    decks: &[DeckRow],
+    rules: &RootRules,
+    effect: retention_popup::RowEffect,
+) {
+    match effect {
+        retention_popup::RowEffect::Add { deck, seq, record } => {
+            report.added += 1;
+            let created = note_deck(report, known, decks, rules, &deck);
+            let hours = if created {
+                hours_text(&DeliveryChoice::Inherit, rules)
+            } else {
+                String::new()
+            };
+            report.records.push(PlannedRecord {
+                record,
+                deck: deck.clone(),
+                seq,
+                hours,
+                place: format!("new in {deck}"),
+            });
+        }
+        retention_popup::RowEffect::Update { deck, seq, record } => {
+            report.updated += 1;
+            report.records.push(PlannedRecord {
+                record,
+                deck: deck.clone(),
+                seq,
+                hours: String::new(),
+                place: format!("stays in {deck}"),
+            });
+        }
+        retention_popup::RowEffect::Skip { reason } => {
+            report.skipped += 1;
+            report.detail.push(reason);
+        }
+        retention_popup::RowEffect::Refuse { reason }
+        | retention_popup::RowEffect::Prompt { reason } => {
+            report.refused = true;
+            report.detail.push(reason);
+        }
+    }
+}
+
+fn hours_text(delivery: &DeliveryChoice, rules: &RootRules) -> String {
+    let (start, end) = match delivery {
+        DeliveryChoice::Inherit => (rules.start, rules.end),
+        DeliveryChoice::Override { start, end, .. } => (*start, *end),
+    };
+    format!("{}–{}", clock(start), clock(end))
+}
+
+fn clock(minute: i64) -> String {
+    let minute = minute.clamp(0, 24 * 60);
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
+fn note_deck(
+    report: &mut FileReport,
+    known: &mut Vec<String>,
+    decks: &[DeckRow],
+    rules: &RootRules,
+    deck: &str,
+) -> bool {
+    let created = !known.iter().any(|name| name == deck);
+    if created {
+        known.push(deck.to_string());
+        report.created.push(deck.to_string());
+    }
+    let overlaps = match decks.iter().find(|row| row.name == deck).map(|row| &row.delivery) {
+        Some(DeliveryChoice::Override { start, end, .. }) => *start < rules.end && rules.start < *end,
+        Some(DeliveryChoice::Inherit) | None => rules.start < rules.end,
+    };
+    if !overlaps && !report.silent.iter().any(|name| name == deck) {
+        report.silent.push(deck.to_string());
+    }
+    created
+}
+
 fn read_decks(path: &Path) -> Result<Vec<DeckRow>, Error> {
     match std::fs::read_to_string(path) {
         Ok(text) => parse_decks(&text),
@@ -592,16 +786,9 @@ mod tests {
     #[test]
     fn import_exports_one_deck_and_a_second_import_does_not_duplicate() {
         let dir = temp_dir();
-        let inbox = dir.join("inbox");
-        std::fs::create_dir_all(&inbox).unwrap();
-        std::fs::write(
-            inbox.join("basic.txt"),
-            include_str!("../fixtures/basic.txt"),
-        )
-        .unwrap();
         let mut catalog = Catalog::load(&dir);
         catalog.create_root().unwrap();
-        catalog.import_inbox("basic.txt").unwrap();
+        commit_file(&mut catalog, &dir, include_str!("../fixtures/basic.txt"));
         let exported = catalog.export_notes().unwrap();
         let text = std::fs::read_to_string(&exported).unwrap();
         assert!(text.contains("abc123XYZ0"));
@@ -613,7 +800,7 @@ mod tests {
                 delivery: DeliveryChoice::Inherit,
             }]
         );
-        catalog.import_inbox("basic.txt").unwrap();
+        commit_file(&mut catalog, &dir, include_str!("../fixtures/basic.txt"));
         assert_eq!(catalog.decks().len(), 1);
         assert_eq!(catalog.decks()[0].name, "Spanish::Verbs");
         assert_eq!(catalog.create_deck().unwrap(), "Deck");
@@ -674,16 +861,9 @@ mod tests {
     #[test]
     fn rename_and_delete_deck_moves_notes() {
         let dir = temp_dir();
-        let inbox = dir.join("inbox");
-        std::fs::create_dir_all(&inbox).unwrap();
-        std::fs::write(
-            inbox.join("basic.txt"),
-            include_str!("../fixtures/basic.txt"),
-        )
-        .unwrap();
         let mut catalog = Catalog::load(&dir);
         catalog.create_root().unwrap();
-        catalog.import_inbox("basic.txt").unwrap();
+        commit_file(&mut catalog, &dir, include_str!("../fixtures/basic.txt"));
         catalog
             .set_override("Spanish::Verbs", 600, 900, 20)
             .unwrap();
@@ -710,14 +890,139 @@ mod tests {
     }
 
     #[test]
-    fn inbox_lists_tsv_and_skips_csv() {
+    fn a_headerless_sheet_stays_unwritten_until_commit() {
         let dir = temp_dir();
-        let inbox = dir.join("inbox");
-        std::fs::create_dir_all(&inbox).unwrap();
-        std::fs::write(inbox.join("notes.tsv"), "x").unwrap();
-        std::fs::write(inbox.join("notes.csv"), "x").unwrap();
-        let catalog = Catalog::load(&dir);
-        assert_eq!(catalog.inbox(), vec!["notes.tsv".to_string()]);
+        let mut catalog = Catalog::load(&dir);
+        catalog.create_root().unwrap();
+        let path = dir.join("plain.txt");
+        std::fs::write(&path, "hola\tadios\n").unwrap();
+        let held = catalog.plan_import(&[path.clone()], &[]).unwrap();
+        assert!(!held.can_confirm);
+        assert!(catalog.commit_import(&held).is_err());
+        let notes = dir.join("roots/r1/collection.anki21");
+        assert!(!notes.is_file());
+        let form = retention_popup::SheetForm {
+            separator: Some('\t'),
+            notetype: Some(retention_popup::NoteKind::Basic),
+            deck: Some("Words".to_string()),
+            columns: None,
+            row1_names: false,
+            duplicate: retention_popup::Duplicate::Update { same_deck: false },
+        };
+        let plan = catalog.plan_import(&[path], &[form]).unwrap();
+        assert!(plan.can_confirm);
+        catalog.commit_import(&plan).unwrap();
+        let text = std::fs::read_to_string(catalog.export_notes().unwrap()).unwrap();
+        assert!(text.contains("hola"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_second_import_keeps_the_deck_sequence_and_memory() {
+        let dir = temp_dir();
+        let mut catalog = Catalog::load(&dir);
+        catalog.create_root().unwrap();
+        commit_file(&mut catalog, &dir, include_str!("../fixtures/basic.txt"));
+        let root = retention_popup::open_root(&dir, "r1").unwrap();
+        retention_popup::write_memory_row(
+            &root,
+            &retention_popup::MemoryRow {
+                guid: "abc123XYZ0".into(),
+                ord: 0,
+                stability: 1.0,
+                difficulty: 1.0,
+                stability_fast: 1.0,
+                due_unix: 20,
+            },
+        )
+        .unwrap();
+        let before = retention_popup::load_library_notes(&root).unwrap();
+        let edited = include_str!("../fixtures/basic.txt").replace("to speak", "hablar");
+        commit_file(&mut catalog, &dir, &edited);
+        let after = retention_popup::load_library_notes(&root).unwrap();
+        assert_eq!(after[0].deck.as_str(), "Spanish::Verbs");
+        assert_eq!(after[0].seq, before[0].seq);
+        assert_eq!(
+            retention_popup::memory_rows(&root).unwrap()[0].due_unix,
+            20
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn selected_files_over_32_mib_are_refused() {
+        let dir = temp_dir();
+        let mut catalog = Catalog::load(&dir);
+        catalog.create_root().unwrap();
+        let path = dir.join("big.txt");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(32 * 1024 * 1024 + 1)
+            .unwrap();
+        let err = catalog.plan_import(&[path], &[]).unwrap_err();
+        assert_eq!(err, "The selected files are larger than 32 MiB");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_library_over_20000_notes_is_refused() {
+        let dir = temp_dir();
+        let mut catalog = Catalog::load(&dir);
+        catalog.create_root().unwrap();
+        let mut body = String::from(
+            "#separator:Tab\n#notetype:Basic\n#deck:D\n#columns:Front\tBack\tguid\n#guid column:3\n",
+        );
+        for index in 0..20_001 {
+            body.push_str(&format!("f{index}\tb\t{index:016x}\n"));
+        }
+        let path = dir.join("many.txt");
+        std::fs::write(&path, body).unwrap();
+        let err = catalog.plan_import(&[path], &[]).unwrap_err();
+        assert_eq!(err, "The library would have more than 20,000 notes");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_second_file_leaves_the_library_bytes_unchanged() {
+        let dir = temp_dir();
+        let mut catalog = Catalog::load(&dir);
+        catalog.create_root().unwrap();
+        commit_file(&mut catalog, &dir, include_str!("../fixtures/basic.txt"));
+        let root = dir.join("roots/r1");
+        let notes = std::fs::read(root.join("collection.anki21")).unwrap();
+        let decks = std::fs::read(root.join("decks.json")).unwrap();
+        let bad = dir.join("bad.txt");
+        std::fs::write(&bad, "\"open\n").unwrap();
+        assert!(catalog.plan_import(&[dir.join("basic.txt"), bad], &[]).is_err());
+        assert_eq!(std::fs::read(root.join("collection.anki21")).unwrap(), notes);
+        assert_eq!(std::fs::read(root.join("decks.json")).unwrap(), decks);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_deck_outside_the_library_window_is_named_on_the_plan() {
+        let dir = temp_dir();
+        let mut catalog = Catalog::load(&dir);
+        catalog.create_root().unwrap();
+        catalog.set_root_rules(540, 1080, 45).unwrap();
+        catalog.create_deck().unwrap();
+        catalog.set_override("Deck", 0, 30, 5).unwrap();
+        let path = dir.join("early.txt");
+        std::fs::write(
+            &path,
+            "#separator:Tab\n#notetype:Basic\n#deck:Deck\n#columns:Front\tBack\none\ttwo\n",
+        )
+        .unwrap();
+        let plan = catalog.plan_import(&[path], &[]).unwrap();
+        assert_eq!(plan.files[0].silent, vec!["Deck".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn commit_file(catalog: &mut Catalog, dir: &Path, body: &str) {
+        let path = dir.join("basic.txt");
+        std::fs::write(&path, body).unwrap();
+        let plan = catalog.plan_import(&[path], &[]).unwrap();
+        assert!(plan.can_confirm);
+        catalog.commit_import(&plan).unwrap();
     }
 }

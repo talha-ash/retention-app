@@ -110,11 +110,67 @@ impl NoteBody {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteKind {
+    Basic,
+    Reversed,
+    Cloze,
+    Choice,
+}
+
+impl NoteKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            NoteKind::Basic => "Basic",
+            NoteKind::Reversed => "Basic (and reversed card)",
+            NoteKind::Cloze => "Cloze",
+            NoteKind::Choice => "Choice",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "Basic" => Some(NoteKind::Basic),
+            "Basic (and reversed card)" => Some(NoteKind::Reversed),
+            "Cloze" => Some(NoteKind::Cloze),
+            "Choice" => Some(NoteKind::Choice),
+            _ => None,
+        }
+    }
+}
+
+/// One spreadsheet record. A missing guid stays `None` until a note is added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRow {
+    pub record: u32,
+    pub guid: Option<Guid>,
+    pub deck: Option<DeckName>,
+    pub kind: Option<NoteKind>,
+    pub fields: Vec<(String, String)>,
+    pub body: Option<NoteBody>,
+}
+
+/// A text file after the quote-aware read. This is not a list of stored notes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextFile {
+    pub rows: Vec<ParsedRow>,
+    pub skipped: u32,
+    /// Separator the file named, or the guess when it named none.
+    pub separator: char,
+    pub separator_named: bool,
+    pub notetype: Option<NoteKind>,
+    pub deck: Option<String>,
+    pub columns: Option<Vec<String>>,
+    pub html: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     pub guid: Guid,
     pub deck: DeckName,
     pub body: NoteBody,
+    /// Import order. `notes.id` stays guid-sorted. Zero is not stored.
+    pub seq: u64,
 }
 
 /// Notes read from one file. `scheduling_rows` is a count of card rows seen in an apkg.
