@@ -701,6 +701,42 @@ fn body_from_fields(
     }
 }
 
+/// A package note type this app does not name. Prompt, Front, or Question is the
+/// front. Explanation, Examples, Back, or Answer is the back. Anything else stays skipped.
+fn plain_card(fields: &HashMap<String, String>) -> Option<NoteBody> {
+    let prompt = named(fields, &["Prompt", "Front", "Question"])?.to_string();
+    let mut back = Vec::new();
+    for name in ["Explanation", "Examples", "Back", "Answer"] {
+        let Some(value) = named(fields, &[name]) else {
+            continue;
+        };
+        if value != prompt && !back.iter().any(|have: &String| have == value) {
+            back.push(value.to_string());
+        }
+    }
+    if back.is_empty() {
+        return None;
+    }
+    let front = match named(fields, &["Topic"]).filter(|topic| *topic != prompt) {
+        Some(topic) => format!("{topic}\n{prompt}"),
+        None => prompt,
+    };
+    Some(NoteBody::Basic {
+        front,
+        back: back.join("\n\n"),
+    })
+}
+
+fn named<'a>(fields: &'a HashMap<String, String>, names: &[&str]) -> Option<&'a str> {
+    names.iter().find_map(|name| {
+        fields
+            .get(*name)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    })
+}
+
 fn require(
     fields: &HashMap<String, String>,
     name: &'static str,
@@ -1088,9 +1124,6 @@ fn note_from_stored(
             guid: Some(guid),
         });
     }
-    let Some(kind) = kind_of(&model.name) else {
-        return Ok(None);
-    };
     let deck_name = match deck_for_note(raw.id, cards, decks) {
         Some(name) => name,
         None if own_library => {
@@ -1112,7 +1145,13 @@ fn note_from_stored(
             *value = html_text(value);
         }
     }
-    let body = body_from_fields(0, Some(&guid), kind, &fields)?;
+    let body = match kind_of(&model.name) {
+        Some(kind) => body_from_fields(0, Some(&guid), kind, &fields)?,
+        None => match plain_card(&fields) {
+            Some(body) => body,
+            None => return Ok(None),
+        },
+    };
     Ok(Some(Note {
         guid,
         deck,
@@ -1274,6 +1313,59 @@ mod tests {
         let import = accept_apkg(&packed).unwrap();
         assert_eq!(import.notes[0].guid.as_str(), "abc123XYZ0");
         same_note(&import.notes[0], &basic_text().rows[0]);
+    }
+
+    #[test]
+    fn a_prompt_and_explanation_note_is_a_basic_card() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE col (id INTEGER PRIMARY KEY, models TEXT NOT NULL, decks TEXT NOT NULL);
+            CREATE TABLE notes (id INTEGER PRIMARY KEY, guid TEXT NOT NULL, mid INTEGER NOT NULL, flds TEXT NOT NULL);
+            CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER NOT NULL, did INTEGER NOT NULL, ord INTEGER NOT NULL);
+            ",
+        )
+        .unwrap();
+        let models = r#"{"9":{"name":"Madinah Grammar","flds":[{"name":"Id","ord":0},{"name":"Topic","ord":1},{"name":"Prompt","ord":2},{"name":"Explanation","ord":3},{"name":"Examples","ord":4}]}}"#;
+        let decks = r#"{"1":{"name":"Default"},"2":{"name":"Madinah Book 3 Grammar::Lesson 01"}}"#;
+        conn.execute(
+            "INSERT INTO col (id, models, decks) VALUES (1, ?1, ?2)",
+            rusqlite::params![models, decks],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO notes (id, guid, mid, flds) VALUES (1, 'b3g01', 9, ?1)",
+            rusqlite::params!["B3-G01-01\u{1f}The three cases\u{1f}Name the three cases\u{1f}Nominative, accusative, genitive\u{1f}al-bayt"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cards (id, nid, did, ord) VALUES (1, 1, 2, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO notes (id, guid, mid, flds) VALUES (2, 'onlyid', 9, ?1)",
+            rusqlite::params!["no-prompt\u{1f}\u{1f}\u{1f}\u{1f}"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cards (id, nid, did, ord) VALUES (2, 2, 2, 0)",
+            [],
+        )
+        .unwrap();
+        let data = conn.serialize(rusqlite::MAIN_DB).unwrap();
+        let packed = zip_entry("collection.anki2", &data.to_vec());
+        let import = accept_apkg(&packed).unwrap();
+        assert_eq!(import.notes.len(), 1);
+        assert_eq!(import.skipped, 1);
+        assert_eq!(import.notes[0].deck.as_str(), "Madinah Book 3 Grammar::Lesson 01");
+        match &import.notes[0].body {
+            NoteBody::Basic { front, back } => {
+                assert_eq!(front, "The three cases\nName the three cases");
+                assert_eq!(back, "Nominative, accusative, genitive\n\nal-bayt");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

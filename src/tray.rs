@@ -14,6 +14,17 @@ use ksni::{Category, MenuItem, Status, ToolTip, Tray};
 pub enum TrayEvent {
     Open,
     Quit,
+    Pause,
+    Resume,
+    ReviewNow,
+    ShowTomorrow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Face {
+    Running,
+    Paused,
+    Asking { count: usize, library: String },
 }
 
 #[derive(Clone)]
@@ -24,6 +35,7 @@ pub struct TrayHandle {
 struct Shared {
     ready: AtomicBool,
     events: Mutex<Option<UnboundedReceiver<TrayEvent>>>,
+    faces: std::sync::mpsc::Sender<Face>,
 }
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
@@ -36,6 +48,10 @@ impl TrayHandle {
 
     pub fn ready(&self) -> bool {
         self.shared.ready.load(Ordering::Acquire)
+    }
+
+    pub fn set_face(&self, face: Face) {
+        let _ = self.shared.faces.send(face);
     }
 }
 
@@ -63,15 +79,17 @@ fn event_stream() -> impl Stream<Item = TrayEvent> + Send + 'static {
 
 fn spawn_shared() -> Arc<Shared> {
     let (events_tx, events_rx) = mpsc::unbounded();
+    let (faces_tx, faces_rx) = std::sync::mpsc::channel();
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let shared = Arc::new(Shared {
         ready: AtomicBool::new(false),
         events: Mutex::new(Some(events_rx)),
+        faces: faces_tx,
     });
     let thread_shared = Arc::clone(&shared);
     let spawned = std::thread::Builder::new()
         .name("retention-tray".into())
-        .spawn(move || serve(thread_shared, events_tx, started_tx));
+        .spawn(move || serve(thread_shared, events_tx, faces_rx, started_tx));
     if spawned.is_ok() {
         let _ = started_rx.recv().unwrap_or(false);
     }
@@ -81,13 +99,17 @@ fn spawn_shared() -> Arc<Shared> {
 fn serve(
     shared: Arc<Shared>,
     events: UnboundedSender<TrayEvent>,
+    faces: std::sync::mpsc::Receiver<Face>,
     started: std::sync::mpsc::Sender<bool>,
 ) {
     // The shell's tray host can come up after this process. Stay registered
     // and attach when the watcher appears, instead of exiting at login.
-    let handle = match (RetentionTray { events })
-        .assume_sni_available(true)
-        .spawn()
+    let handle = match (RetentionTray {
+        events,
+        face: Face::Running,
+    })
+    .assume_sni_available(true)
+    .spawn()
     {
         Ok(handle) => handle,
         Err(err) => {
@@ -98,14 +120,15 @@ fn serve(
     };
     shared.ready.store(true, Ordering::Release);
     let _ = started.send(true);
-    // The service runs on ksni's runtime. Hold the handle so this thread
-    // outlives the registration.
-    std::thread::park();
-    drop(handle);
+    // The service runs on ksni's runtime. Apply face updates on this thread.
+    while let Ok(face) = faces.recv() {
+        handle.update(|tray| tray.face = face);
+    }
 }
 
 struct RetentionTray {
     events: UnboundedSender<TrayEvent>,
+    face: Face,
 }
 
 impl RetentionTray {
@@ -141,29 +164,48 @@ impl Tray for RetentionTray {
     }
 
     fn tool_tip(&self) -> ToolTip {
+        let description = match self.face {
+            Face::Running => "Open, pause, or quit",
+            Face::Paused | Face::Asking { .. } => "Cards are paused",
+        };
         ToolTip {
             title: "Retention".into(),
-            description: "Open or quit".into(),
+            description: description.into(),
             ..ToolTip::default()
         }
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![
-            StandardItem {
-                label: "Open".into(),
-                activate: Box::new(|tray: &mut Self| tray.emit(TrayEvent::Open)),
-                ..StandardItem::default()
+        let mut items = vec![item("Open", TrayEvent::Open)];
+        match &self.face {
+            Face::Running => items.push(item("Pause", TrayEvent::Pause)),
+            Face::Paused => items.push(item("Resume", TrayEvent::Resume)),
+            Face::Asking { count, library } => {
+                items.push(item(
+                    &format!("Review {count} cards from {library} now"),
+                    TrayEvent::ReviewNow,
+                ));
+                items.push(item(
+                    &format!(
+                        "Show {count} cards from {library} tomorrow without changing how well they are remembered"
+                    ),
+                    TrayEvent::ShowTomorrow,
+                ));
+                items.push(item("Pause", TrayEvent::Pause));
             }
-            .into(),
-            StandardItem {
-                label: "Quit".into(),
-                activate: Box::new(|tray: &mut Self| tray.emit(TrayEvent::Quit)),
-                ..StandardItem::default()
-            }
-            .into(),
-        ]
+        }
+        items.push(item("Quit", TrayEvent::Quit));
+        items
     }
+}
+
+fn item(label: &str, event: TrayEvent) -> MenuItem<RetentionTray> {
+    StandardItem {
+        label: label.into(),
+        activate: Box::new(move |tray: &mut RetentionTray| tray.emit(event)),
+        ..StandardItem::default()
+    }
+    .into()
 }
 
 fn disk() -> ksni::Icon {
@@ -216,33 +258,80 @@ mod tests {
     #[test]
     fn left_click_opens_and_the_menu_quits() {
         let (tx, mut rx) = mpsc::unbounded();
-        let mut tray = RetentionTray { events: tx };
+        let mut tray = RetentionTray {
+            events: tx,
+            face: Face::Running,
+        };
         assert_eq!(tray.id(), "retention-popup");
         assert_eq!(tray.title(), "Retention");
         assert_eq!(tray.category(), Category::ApplicationStatus);
         assert_eq!(tray.status(), Status::Active);
         assert_eq!(tray.tool_tip().title, "Retention");
-        assert_eq!(tray.tool_tip().description, "Open or quit");
+        assert_eq!(tray.tool_tip().description, "Open, pause, or quit");
         assert_eq!(tray.icon_pixmap().len(), 1);
 
         tray.activate(0, 0);
         assert_eq!(rx.try_recv(), Ok(TrayEvent::Open));
 
-        let mut menu = tray.menu();
-        let MenuItem::Standard(open) = menu.remove(0) else {
-            panic!("open item");
-        };
-        let MenuItem::Standard(quit) = menu.remove(0) else {
-            panic!("quit item");
-        };
-        assert_eq!(open.label, "Open");
-        assert_eq!(quit.label, "Quit");
-        assert!(menu.is_empty());
-
-        (open.activate)(&mut tray);
-        (quit.activate)(&mut tray);
+        let labels = activate_labels(&mut tray);
+        assert_eq!(labels, vec!["Open", "Pause", "Quit"]);
         assert_eq!(rx.try_recv(), Ok(TrayEvent::Open));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Pause));
         assert_eq!(rx.try_recv(), Ok(TrayEvent::Quit));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn paused_and_asking_faces_name_the_hold() {
+        let (tx, mut rx) = mpsc::unbounded();
+        let mut tray = RetentionTray {
+            events: tx,
+            face: Face::Paused,
+        };
+        assert_eq!(tray.status(), Status::Active);
+        assert_eq!(tray.tool_tip().description, "Cards are paused");
+        assert_eq!(
+            activate_labels(&mut tray),
+            vec!["Open", "Resume", "Quit"]
+        );
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Open));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Resume));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Quit));
+
+        tray.face = Face::Asking {
+            count: 2,
+            library: "fixture".into(),
+        };
+        assert_eq!(tray.tool_tip().description, "Cards are paused");
+        assert_eq!(
+            activate_labels(&mut tray),
+            vec![
+                "Open",
+                "Review 2 cards from fixture now",
+                "Show 2 cards from fixture tomorrow without changing how well they are remembered",
+                "Pause",
+                "Quit",
+            ]
+        );
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Open));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::ReviewNow));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::ShowTomorrow));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Pause));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Quit));
+        tray.activate(1, 1);
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Open));
+    }
+
+    fn activate_labels(tray: &mut RetentionTray) -> Vec<String> {
+        tray.menu()
+            .into_iter()
+            .map(|item| {
+                let MenuItem::Standard(item) = item else {
+                    panic!("standard item");
+                };
+                (item.activate)(tray);
+                item.label
+            })
+            .collect()
     }
 }

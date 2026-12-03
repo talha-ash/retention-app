@@ -16,6 +16,12 @@ pub struct DeckRow {
     pub delivery: DeliveryChoice,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteLine {
+    pub deck: String,
+    pub prompt: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootRules {
     pub start: i64,
@@ -69,6 +75,7 @@ pub struct Catalog {
     roots: Vec<String>,
     open: Option<String>,
     decks: Vec<DeckRow>,
+    notes: Vec<NoteLine>,
 }
 
 impl Catalog {
@@ -78,6 +85,7 @@ impl Catalog {
             roots: list_roots(data_dir),
             open: None,
             decks: Vec::new(),
+            notes: Vec::new(),
         }
     }
 
@@ -91,6 +99,10 @@ impl Catalog {
 
     pub fn decks(&self) -> &[DeckRow] {
         &self.decks
+    }
+
+    pub fn notes(&self) -> &[NoteLine] {
+        &self.notes
     }
 
     pub fn create_root(&mut self) -> Result<String, Error> {
@@ -108,6 +120,7 @@ impl Catalog {
         let decks = read_decks(&self.data_dir.join("roots").join(id).join("decks.json"))?;
         self.open = Some(id.to_string());
         self.decks = decks;
+        self.refresh_notes();
         Ok(())
     }
 
@@ -173,6 +186,7 @@ impl Catalog {
         &self,
         paths: &[PathBuf],
         forms: &[retention_popup::SheetForm],
+        into_deck: Option<&str>,
     ) -> Result<ImportPlan, String> {
         let id = self.open.clone().ok_or_else(|| "Choose a library first.".to_string())?;
         let mut total = 0u64;
@@ -218,7 +232,11 @@ impl Catalog {
                 let import =
                     retention_popup::accept_apkg(&bytes).map_err(|err| format!("{name}: {err}"))?;
                 report.skipped = import.skipped;
-                for note in import.notes {
+                for mut note in import.notes {
+                    if let Some(target) = into_deck {
+                        note.deck = retention_popup::DeckName::new(target.to_string())
+                            .ok_or_else(|| "Choose a deck first.".to_string())?;
+                    }
                     match retention_popup::apply_notes(&mut library, note) {
                         Ok(effect) => record_effect(
                             &mut report,
@@ -234,7 +252,7 @@ impl Catalog {
                 let bytes = std::fs::read(path).map_err(|err| format!("{name}: {err}"))?;
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|_| format!("{name} is not utf-8"))?;
-                let form = forms.get(index).cloned().unwrap_or(retention_popup::SheetForm {
+                let mut form = forms.get(index).cloned().unwrap_or(retention_popup::SheetForm {
                     separator: None,
                     notetype: None,
                     deck: None,
@@ -242,6 +260,9 @@ impl Catalog {
                     row1_names: false,
                     duplicate: retention_popup::Duplicate::Update { same_deck: false },
                 });
+                if let Some(target) = into_deck {
+                    form.deck = Some(target.to_string());
+                }
                 let sheet = retention_popup::accept_sheet(
                     text,
                     form.separator,
@@ -290,6 +311,7 @@ impl Catalog {
             .map_err(|err| err.to_string())?;
         self.decks = read_decks(&self.data_dir.join("roots").join(id).join("decks.json"))
             .map_err(|_| "The deck list could not be read.".to_string())?;
+        self.refresh_notes();
         Ok(())
     }
 
@@ -315,6 +337,7 @@ impl Catalog {
         if self.open.as_deref() == Some(id) {
             self.open = None;
             self.decks.clear();
+            self.notes.clear();
         }
         Ok(())
     }
@@ -370,6 +393,7 @@ impl Catalog {
         row.name = to;
         self.write_decks(&decks)?;
         self.decks = decks;
+        self.refresh_notes();
         Ok(())
     }
 
@@ -390,7 +414,30 @@ impl Catalog {
             .collect();
         self.write_decks(&decks)?;
         self.decks = decks;
+        self.refresh_notes();
         Ok(())
+    }
+
+    fn refresh_notes(&mut self) {
+        let Some(id) = self.open.clone() else {
+            self.notes.clear();
+            return;
+        };
+        let Ok(root) = retention_popup::open_root(&self.data_dir, &id) else {
+            self.notes.clear();
+            return;
+        };
+        let Ok(notes) = retention_popup::load_library_notes(&root) else {
+            self.notes.clear();
+            return;
+        };
+        self.notes = notes
+            .iter()
+            .map(|note| NoteLine {
+                deck: note.deck.as_str().to_string(),
+                prompt: lead(&note.body),
+            })
+            .collect();
     }
 
     fn root_dir(&self, id: &str) -> Result<PathBuf, Error> {
@@ -414,6 +461,23 @@ impl Catalog {
         let id = self.open.as_deref().ok_or(Error::MissingRoot)?;
         let dir = self.data_dir.join("roots").join(id);
         atomic_write(&dir, "decks.json", render_decks(decks).as_bytes())
+    }
+}
+
+fn lead(body: &retention_popup::NoteBody) -> String {
+    let text = match body {
+        retention_popup::NoteBody::Basic { front, .. }
+        | retention_popup::NoteBody::Reversed { front, .. } => front.as_str(),
+        retention_popup::NoteBody::Cloze { text } => text.as_str(),
+        retention_popup::NoteBody::Choice { prompt, .. } => prompt.as_str(),
+    };
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = flat.chars();
+    let short: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
     }
 }
 
@@ -896,7 +960,7 @@ mod tests {
         catalog.create_root().unwrap();
         let path = dir.join("plain.txt");
         std::fs::write(&path, "hola\tadios\n").unwrap();
-        let held = catalog.plan_import(&[path.clone()], &[]).unwrap();
+        let held = catalog.plan_import(&[path.clone()], &[], None).unwrap();
         assert!(!held.can_confirm);
         assert!(catalog.commit_import(&held).is_err());
         let notes = dir.join("roots/r1/collection.anki21");
@@ -909,7 +973,7 @@ mod tests {
             row1_names: false,
             duplicate: retention_popup::Duplicate::Update { same_deck: false },
         };
-        let plan = catalog.plan_import(&[path], &[form]).unwrap();
+        let plan = catalog.plan_import(&[path], &[form], None).unwrap();
         assert!(plan.can_confirm);
         catalog.commit_import(&plan).unwrap();
         let text = std::fs::read_to_string(catalog.export_notes().unwrap()).unwrap();
@@ -959,7 +1023,7 @@ mod tests {
             .unwrap()
             .set_len(32 * 1024 * 1024 + 1)
             .unwrap();
-        let err = catalog.plan_import(&[path], &[]).unwrap_err();
+        let err = catalog.plan_import(&[path], &[], None).unwrap_err();
         assert_eq!(err, "The selected files are larger than 32 MiB");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -977,7 +1041,7 @@ mod tests {
         }
         let path = dir.join("many.txt");
         std::fs::write(&path, body).unwrap();
-        let err = catalog.plan_import(&[path], &[]).unwrap_err();
+        let err = catalog.plan_import(&[path], &[], None).unwrap_err();
         assert_eq!(err, "The library would have more than 20,000 notes");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -993,7 +1057,7 @@ mod tests {
         let decks = std::fs::read(root.join("decks.json")).unwrap();
         let bad = dir.join("bad.txt");
         std::fs::write(&bad, "\"open\n").unwrap();
-        assert!(catalog.plan_import(&[dir.join("basic.txt"), bad], &[]).is_err());
+        assert!(catalog.plan_import(&[dir.join("basic.txt"), bad], &[], None).is_err());
         assert_eq!(std::fs::read(root.join("collection.anki21")).unwrap(), notes);
         assert_eq!(std::fs::read(root.join("decks.json")).unwrap(), decks);
         let _ = std::fs::remove_dir_all(dir);
@@ -1013,15 +1077,35 @@ mod tests {
             "#separator:Tab\n#notetype:Basic\n#deck:Deck\n#columns:Front\tBack\none\ttwo\n",
         )
         .unwrap();
-        let plan = catalog.plan_import(&[path], &[]).unwrap();
+        let plan = catalog.plan_import(&[path], &[], None).unwrap();
         assert_eq!(plan.files[0].silent, vec!["Deck".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_grammar_package_lists_in_the_deck_it_was_placed_in() {
+        let dir = temp_dir();
+        let mut catalog = Catalog::load(&dir);
+        catalog.create_root().unwrap();
+        catalog.create_deck().unwrap();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("sample apkg files/MadinahBook3_L01_Grammar.apkg");
+        let kept = catalog.plan_import(&[path.clone()], &[], None).unwrap();
+        assert_eq!(kept.files[0].added, 56);
+        assert_eq!(kept.notes[0].deck.as_str(), "Madinah Book 3 Grammar::Lesson 01");
+        let placed = catalog.plan_import(&[path], &[], Some("Deck")).unwrap();
+        assert!(placed.notes.iter().all(|note| note.deck.as_str() == "Deck"));
+        catalog.commit_import(&placed).unwrap();
+        assert_eq!(catalog.notes().len(), 56);
+        assert!(catalog.notes().iter().all(|line| line.deck == "Deck"));
+        assert!(catalog.notes().iter().any(|line| line.prompt.contains("three cases")));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     fn commit_file(catalog: &mut Catalog, dir: &Path, body: &str) {
         let path = dir.join("basic.txt");
         std::fs::write(&path, body).unwrap();
-        let plan = catalog.plan_import(&[path], &[]).unwrap();
+        let plan = catalog.plan_import(&[path], &[], None).unwrap();
         assert!(plan.can_confirm);
         catalog.commit_import(&plan).unwrap();
     }
