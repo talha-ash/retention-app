@@ -174,6 +174,9 @@ enum Message {
     GapUp,
     GapDown,
     Import,
+    ImportDeck,
+    PlaceIn(String),
+    Study,
     FilesPicked(Result<Vec<PathBuf>, String>),
     FormSeparator(usize, char),
     FormKind(usize, Option<retention_popup::NoteKind>),
@@ -304,12 +307,29 @@ impl App {
                 self.editor.nudge(editor::Step::Gap, false);
                 Task::none()
             }
-            Message::Import => Task::perform(choose_files(), Message::FilesPicked),
+            Message::Import => {
+                self.editor.aim_import(None);
+                Task::perform(choose_files(), Message::FilesPicked)
+            }
+            Message::ImportDeck => {
+                let deck = match self.editor.place() {
+                    editor::Place::Inside(editor::Focus::Deck(name)) => Some(name.clone()),
+                    _ => None,
+                };
+                self.editor.aim_import(deck);
+                Task::perform(choose_files(), Message::FilesPicked)
+            }
+            Message::PlaceIn(deck) => {
+                self.editor.place_in(deck);
+                Task::none()
+            }
+            Message::Study => self.study_now(),
             Message::FilesPicked(Ok(paths)) => {
                 self.editor.offer_files(paths);
                 Task::none()
             }
             Message::FilesPicked(Err(reason)) => {
+                self.editor.aim_import(None);
                 self.editor.set_status(reason);
                 Task::none()
             }
@@ -758,10 +778,10 @@ impl App {
                 "Cards from this library appear between these times."
             }
             editor::Place::Inside(editor::Focus::Deck(_)) => {
-                "Use the library schedule, or set times for this deck only."
+                "Study these notes now, or import a file into this deck."
             }
             editor::Place::Inside(editor::Focus::Notes) => {
-                "Choose one or more .apkg, .csv, .txt, or .tsv files."
+                "Import files here, or open a deck and import into that deck."
             }
             editor::Place::Settings => "Due cards open in this corner.",
         }
@@ -794,7 +814,14 @@ impl App {
     }
 
     fn deck_page(&self) -> Element<'_, Message> {
+        let name = match self.editor.place() {
+            editor::Place::Inside(editor::Focus::Deck(name)) => name.clone(),
+            _ => String::new(),
+        };
         let mut body = column![
+            self.note_list(Some(name.as_str())),
+            wide("Study now", Message::Study),
+            wide("Import into this deck", Message::ImportDeck),
             text_input("Name", self.editor.name())
                 .on_input(Message::NameChanged)
                 .padding(10)
@@ -824,6 +851,51 @@ impl App {
             .into()
     }
 
+    fn note_list(&self, deck: Option<&str>) -> Element<'_, Message> {
+        let lines: Vec<_> = self
+            .editor
+            .catalog()
+            .notes()
+            .iter()
+            .filter(|line| deck.is_none_or(|name| line.deck == name))
+            .collect();
+        if lines.is_empty() {
+            let empty = if deck.is_some() {
+                "This deck has no notes."
+            } else {
+                "No notes yet."
+            };
+            return text(empty).size(14).color(MUTED).into();
+        }
+        let mut list = Column::new().spacing(6).width(Length::Fill);
+        for line in lines {
+            let label = match deck {
+                Some(_) => line.prompt.clone(),
+                None => format!("{}   {}", line.deck, line.prompt),
+            };
+            list = list.push(text(label).size(14).color(FG));
+        }
+        list.into()
+    }
+
+    fn study_now(&mut self) -> Task<Message> {
+        if self.review.blocks_corner() {
+            self.editor.set_status("Cards are paused.");
+            return Task::none();
+        }
+        let deck = match self.editor.place() {
+            editor::Place::Inside(editor::Focus::Deck(name)) => Some(name.clone()),
+            _ => None,
+        };
+        if self.review.study_now(deck.as_deref(), unix_now(), self.offset) {
+            self.tray.set_face(self.review.tray_face());
+            self.ensure_popup()
+        } else {
+            self.editor.set_status("No card to study.");
+            Task::none()
+        }
+    }
+
     fn import_page(&self) -> Element<'_, Message> {
         if self.editor.catalog().open_id().is_none() {
             return text("Choose a library first.").size(14).color(MUTED).into();
@@ -842,6 +914,8 @@ impl App {
         if today.unreadable {
             list = list.push(text("New-card count could not be read.").size(14).color(ACCENT));
         }
+        list = list.push(self.note_list(None));
+        list = list.push(wide("Study now", Message::Study));
         list = list.push(wide("Import", Message::Import));
         list = list.push(wide("Export notes", Message::Export));
         if let Some(draft) = self.editor.draft() {
@@ -860,6 +934,23 @@ impl App {
 
     fn import_draft<'a>(&'a self, draft: &'a editor::ImportDraft) -> Element<'a, Message> {
         let mut body = Column::new().spacing(10).width(Length::Fill);
+        if draft.sheets.iter().any(|sheet| !sheet) {
+            let mut decks = Row::new().spacing(8);
+            decks = decks.push(chip(
+                "File's decks",
+                draft.into_deck.is_none(),
+                Message::PlaceIn(String::new()),
+            ));
+            for row in self.editor.catalog().decks() {
+                let on = draft.into_deck.as_deref() == Some(row.name.as_str());
+                decks = decks.push(chip(
+                    row.name.as_str(),
+                    on,
+                    Message::PlaceIn(row.name.clone()),
+                ));
+            }
+            body = body.push(decks);
+        }
         for (index, path) in draft.paths.iter().enumerate() {
             let name = path
                 .file_name()

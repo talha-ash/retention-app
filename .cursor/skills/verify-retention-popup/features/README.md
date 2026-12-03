@@ -47,3 +47,4 @@ Keep implementation details out of the map. Name only user paths, stable handles
 - [Answer a path](./answer-path.md) covers the two quest choices and the locked-path line.
 - [Close the card](./close-card.md) covers the × control leaving the process up.
 - [Quit](./quit.md) covers the Quit button ending the process.
+- [Pause](./pause.md) covers the tray pause, the paused tooltip, relaunch, and the two resume actions.

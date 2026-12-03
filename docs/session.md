@@ -16,4 +16,4 @@ A config that still uses `hyprland.conf` uses this line instead.
 exec-once = retention-popup
 ```
 
-Dismissing the corner card does not exit the process. Quit on the control card does. A second start exits while the first process is still running.
+Dismissing the corner card does not exit the process. Quit on the control card does. A pause saved in the running root is still on when autostart launches the binary again, and the tray tooltip reads `Cards are paused` until Resume. A second start exits while the first process is still running.

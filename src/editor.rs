@@ -82,6 +82,8 @@ pub struct ImportDraft {
     pub forms: Vec<retention_popup::SheetForm>,
     pub plan: Result<library::ImportPlan, String>,
     pub faces: Vec<String>,
+    /// `Some` puts every file in this deck. `None` keeps the deck named in the file.
+    pub into_deck: Option<String>,
 }
 
 pub struct Editor {
@@ -93,6 +95,7 @@ pub struct Editor {
     name: String,
     pending: Option<Pending>,
     draft: Option<ImportDraft>,
+    import_target: Option<String>,
 }
 
 impl Editor {
@@ -110,6 +113,7 @@ impl Editor {
             name: String::new(),
             pending: None,
             draft: None,
+            import_target: None,
         }
     }
 
@@ -314,8 +318,13 @@ impl Editor {
         self.draft.as_ref()
     }
 
+    pub fn aim_import(&mut self, deck: Option<String>) {
+        self.import_target = deck.filter(|name| !name.is_empty());
+    }
+
     pub fn offer_files(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
+            self.import_target = None;
             return;
         }
         let mut forms = Vec::new();
@@ -344,7 +353,17 @@ impl Editor {
                 can_confirm: false,
             }),
             faces: Vec::new(),
+            into_deck: self.import_target.take(),
         });
+        self.replan();
+    }
+
+    pub fn place_in(&mut self, deck: String) {
+        let trimmed = deck.trim().to_string();
+        let into_deck = if trimmed.is_empty() { None } else { Some(trimmed) };
+        if let Some(draft) = self.draft.as_mut() {
+            draft.into_deck = into_deck;
+        }
         self.replan();
     }
 
@@ -446,7 +465,8 @@ impl Editor {
         };
         let paths = draft.paths.clone();
         let forms = draft.forms.clone();
-        let plan = self.catalog.plan_import(&paths, &forms);
+        let into_deck = draft.into_deck.clone();
+        let plan = self.catalog.plan_import(&paths, &forms, into_deck.as_deref());
         let faces = preview_faces(&paths, &forms);
         let Some(draft) = self.draft.as_mut() else {
             return;

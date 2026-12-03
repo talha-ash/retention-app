@@ -587,6 +587,74 @@ impl Review {
         Act::of(true, true, false, true)
     }
 
+    /// Opens one card from `deck`, or from any deck when `deck` is `None`.
+    /// The gap and the library hours do not apply. A card already open stays open.
+    pub fn study_now(&mut self, deck: Option<&str>, now: i64, offset: i64) -> bool {
+        if self.hold.blocks_corner() {
+            return false;
+        }
+        if self.open.is_some() {
+            return true;
+        }
+        self.roll_day(now, offset);
+        let Some((face, fresh, dir, mate)) = self.next_study(deck) else {
+            return false;
+        };
+        if fresh {
+            if face.ord == 0 && mate {
+                self.pending_back = Some(face.guid.clone());
+            } else if face.ord == 1 {
+                self.pending_back = None;
+            }
+            self.today_count = self.today_count.saturating_add(1);
+            self.today_day = Some(civil_day(now, offset));
+            self.today_bad = false;
+            self.next_is_new = false;
+            let day = self.today_day.clone().unwrap_or_default();
+            let _ = write_new_today(&dir, &day, self.today_count);
+        } else {
+            self.next_is_new = true;
+        }
+        self.last_popup = Some(now);
+        let mut open = OpenCard::from_face(face);
+        open.fresh = fresh;
+        self.open = Some(open);
+        true
+    }
+
+    fn next_study(&self, deck: Option<&str>) -> Option<(Face, bool, PathBuf, bool)> {
+        let loaded = self.session.as_ref()?;
+        let mut waiting: Option<&Face> = None;
+        let mut due: Option<&Face> = None;
+        for face in &loaded.faces {
+            if deck.is_some_and(|name| face.deck != name) {
+                continue;
+            }
+            let fresh = loaded
+                .fresh
+                .iter()
+                .any(|item| item.face.guid == face.guid && item.face.ord == face.ord);
+            if fresh {
+                if waiting.is_none() {
+                    waiting = Some(face);
+                }
+            } else {
+                due = Some(face);
+                break;
+            }
+        }
+        let face = due.or(waiting)?.clone();
+        let fresh = loaded
+            .fresh
+            .iter()
+            .any(|item| item.face.guid == face.guid && item.face.ord == face.ord);
+        let mate = loaded
+            .fresh
+            .iter()
+            .any(|item| item.face.guid == face.guid && item.face.ord != face.ord);
+        Some((face, fresh, loaded.dir.clone(), mate))
+    }
+
     pub fn review_now(&mut self, now: i64) -> Act {
         if self.hold.phase() != crate::pause::Phase::Asking {
             return Act::idle();
@@ -1729,6 +1797,29 @@ mod tests {
             Review::choose_root(&dir, Some("kept")).as_deref(),
             Some("kept")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn study_now_opens_during_the_gap() {
+        let dir = import(
+            "fixture",
+            include_str!("../fixtures/basic.txt"),
+            ROOT_SECONDS,
+            None,
+        );
+        let mut review = Review::new();
+        assert!(review.load(&dir, "fixture"));
+        assert_open_prompt(&mut review, NOW, "hablar");
+        review.dismiss();
+        assert!(matches!(review.tick(NOW, 0), Tick::Wait));
+        assert!(review.study_now(Some("Spanish::Verbs"), NOW, 0));
+        match review.card() {
+            Some(Card::Prompt { text }) => assert_eq!(text, "hablar"),
+            other => panic!("{other:?}"),
+        }
+        review.dismiss();
+        assert!(!review.study_now(Some("missing"), NOW, 0));
         let _ = std::fs::remove_dir_all(dir);
     }
 
