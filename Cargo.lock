@@ -3090,6 +3090,7 @@ name = "retention-popup"
 version = "0.1.0"
 dependencies = [
  "ashpd",
+ "bytemuck",
  "fsrs",
  "iced",
  "iced_layershell",
