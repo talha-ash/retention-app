@@ -8,13 +8,16 @@ mod markdown;
 mod pause;
 mod review;
 mod session;
+mod smoke;
 mod tray;
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use iced::widget::shader::Shader;
 use iced::widget::{
-    Column, Row, Space, button, column, container, mouse_area, row, scrollable, text, text_input,
+    Column, Row, Space, Stack, button, column, container, mouse_area, row, scrollable, text,
+    text_input,
 };
 use iced::{Background, Border, Color, Element, Length, Subscription, Task, Theme};
 use iced_layershell::build_pattern::daemon;
@@ -49,7 +52,7 @@ fn listen(event: iced::Event, _: iced::event::Status, id: iced::window::Id) -> O
     }
 }
 
-const POPUP_SIZE: (u32, u32) = (460, 360);
+const POPUP_SIZE: (u32, u32) = (652, 552);
 const MARGIN: i32 = 16;
 
 fn main() -> iced_layershell::Result {
@@ -142,6 +145,8 @@ struct App {
     desk: desk::Desk<iced::window::Id>,
     popup_id: Option<iced::window::Id>,
     tray: tray::TrayHandle,
+    opened_at: Option<Instant>,
+    smoke_time: f32,
 }
 
 fn corner_anchor(corner: review::Corner) -> Anchor {
@@ -160,6 +165,7 @@ enum Message {
     Tick,
     ShowAnswer,
     Toggle(String),
+    Glow,
     Continue,
     Grade(retention_popup::Grade),
     Quit,
@@ -230,13 +236,20 @@ impl App {
             desk: desk::Desk::absent(),
             popup_id: None,
             tray,
+            opened_at: None,
+            smoke_time: 0.0,
         }
     }
 
-    fn subscription(_state: &Self) -> Subscription<Message> {
+    fn subscription(state: &Self) -> Subscription<Message> {
         let tick = iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick);
+        let smoke = state
+            .popup_id
+            .is_some()
+            .then(|| iced::time::every(Duration::from_millis(32)).map(|_| Message::Glow));
         Subscription::batch(
             std::iter::once(tick)
+                .chain(smoke)
                 .chain(std::iter::once(iced::event::listen_with(listen)))
                 .chain(std::iter::once(Subscription::run(boot_stream)))
                 .chain(std::iter::once(tray::subscription().map(Message::Tray))),
@@ -266,6 +279,12 @@ impl App {
             }
             Message::Continue => self.commit_review(),
             Message::Grade(grade) => self.grade(grade),
+            Message::Glow => {
+                if let Some(start) = self.opened_at {
+                    self.smoke_time = start.elapsed().as_secs_f32();
+                }
+                Task::none()
+            }
             Message::Quit => iced::exit(),
             Message::NewRoot => {
                 let follow = self.editor.new_root();
@@ -565,10 +584,14 @@ impl App {
             namespace: Some("retention-card".into()),
         });
         self.popup_id = Some(id);
+        self.opened_at = Some(Instant::now());
+        self.smoke_time = 0.0;
         task
     }
 
     fn close_popup(&mut self) -> Task<Message> {
+        self.opened_at = None;
+        self.smoke_time = 0.0;
         match self.popup_id.take() {
             Some(id) => Task::done(Message::RemoveWindow(id)),
             None => Task::none(),
@@ -577,7 +600,22 @@ impl App {
 
     fn view(&self, id: iced::window::Id) -> Element<'_, Message> {
         if self.popup_id == Some(id) {
-            quest_card(self.study_card())
+            Stack::with_children([
+                Shader::new(smoke::Smoke {
+                    time: self.smoke_time,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+                container(quest_card(self.study_card()))
+                    .padding(smoke::PAD)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+            ])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
         } else {
             self.desktop()
         }
@@ -1257,7 +1295,10 @@ impl App {
                     body = body.push(choice_row(label, on, Message::Toggle(id)));
                 }
                 column![
-                    scrollable(body).width(Length::Fill).height(Length::Fill),
+                    scrollable(body)
+                        .spacing(8)
+                        .width(Length::Fill)
+                        .height(Length::Fill),
                     card_button("Continue", Message::Continue),
                 ]
                 .spacing(12)
@@ -1280,6 +1321,7 @@ fn reading(parts: &[&str]) -> Element<'static, Message> {
         }
     }
     scrollable(col)
+        .spacing(8)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
