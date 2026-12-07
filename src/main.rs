@@ -1365,6 +1365,7 @@ fn block_line(block: &markdown::Block) -> Element<'static, Message> {
     iced::widget::text::Rich::with_spans(spans)
         .size(size)
         .width(Length::Fill)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .into()
 }
 
