@@ -1088,18 +1088,65 @@ mod tests {
         let mut catalog = Catalog::load(&dir);
         catalog.create_root().unwrap();
         catalog.create_deck().unwrap();
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("sample apkg files/MadinahBook3_L01_Grammar.apkg");
+        let path = dir.join("grammar.apkg");
+        std::fs::write(&path, two_note_package()).unwrap();
         let kept = catalog.plan_import(&[path.clone()], &[], None).unwrap();
-        assert_eq!(kept.files[0].added, 56);
-        assert_eq!(kept.notes[0].deck.as_str(), "Madinah Book 3 Grammar::Lesson 01");
+        assert_eq!(kept.files[0].added, 2);
+        assert_eq!(kept.notes[0].deck.as_str(), "Pack::One");
         let placed = catalog.plan_import(&[path], &[], Some("Deck")).unwrap();
         assert!(placed.notes.iter().all(|note| note.deck.as_str() == "Deck"));
         catalog.commit_import(&placed).unwrap();
-        assert_eq!(catalog.notes().len(), 56);
+        assert_eq!(catalog.notes().len(), 2);
         assert!(catalog.notes().iter().all(|line| line.deck == "Deck"));
-        assert!(catalog.notes().iter().any(|line| line.prompt.contains("three cases")));
+        assert!(catalog
+            .notes()
+            .iter()
+            .any(|line| line.prompt.contains("three cases")));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn two_note_package() -> Vec<u8> {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE col (id INTEGER PRIMARY KEY, models TEXT NOT NULL, decks TEXT NOT NULL);
+            CREATE TABLE notes (id INTEGER PRIMARY KEY, guid TEXT NOT NULL, mid INTEGER NOT NULL, flds TEXT NOT NULL);
+            CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER NOT NULL, did INTEGER NOT NULL, ord INTEGER NOT NULL);
+            ",
+        )
+        .unwrap();
+        let models = r#"{"1":{"name":"Basic","flds":[{"name":"Front","ord":0},{"name":"Back","ord":1}],"tmpls":[{"name":"Card 1","ord":0}]}}"#;
+        let decks = r#"{"1":{"name":"Default"},"2":{"name":"Pack::One"}}"#;
+        conn.execute(
+            "INSERT INTO col (id, models, decks) VALUES (1, ?1, ?2)",
+            params![models, decks],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO notes (id, guid, mid, flds) VALUES (1, 'packone01', 1, ?1)",
+            params!["Name the three cases\u{1f}Nominative, accusative, genitive"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO notes (id, guid, mid, flds) VALUES (2, 'packone02', 1, ?1)",
+            params!["The other card\u{1f}back"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cards (id, nid, did, ord) VALUES (1, 1, 2, 0), (2, 2, 2, 0)",
+            [],
+        )
+        .unwrap();
+        let sqlite = conn.serialize(rusqlite::MAIN_DB).unwrap();
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "collection.anki21",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        std::io::Write::write_all(&mut writer, &sqlite).unwrap();
+        writer.finish().unwrap().into_inner()
     }
 
     fn commit_file(catalog: &mut Catalog, dir: &Path, body: &str) {
