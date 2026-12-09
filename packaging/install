@@ -1,0 +1,29 @@
+#!/bin/bash
+# Install or replace Retention from this unpacked release archive.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+for file in retention-popup retention-controls.desktop retention-popup.svg retention-popup.service; do
+  if [[ ! -f "$here/$file" ]]; then
+    echo "Missing $file next to install. Unpack the release archive and run ./install from inside it." >&2
+    exit 1
+  fi
+done
+
+sudo command install -Dm755 "$here/retention-popup" /usr/bin/retention-popup
+sudo command install -Dm644 "$here/retention-controls.desktop" /usr/share/applications/retention-controls.desktop
+sudo command install -Dm644 "$here/retention-popup.svg" /usr/share/icons/hicolor/scalable/apps/retention-popup.svg
+sudo command install -Dm644 "$here/retention-popup.service" /usr/lib/systemd/user/retention-popup.service
+sudo systemctl --global enable retention-popup.service
+if command -v gtk-update-icon-cache >/dev/null; then
+  sudo gtk-update-icon-cache -f /usr/share/icons/hicolor >/dev/null
+fi
+
+systemctl --user daemon-reload
+if systemctl --user is-active --quiet retention-popup.service; then
+  systemctl --user restart retention-popup.service
+  echo "Updated Retention and restarted it."
+else
+  systemctl --user start retention-popup.service
+  echo "Installed Retention and started it."
+fi
