@@ -30,6 +30,7 @@ jobs:
           bash -n packaging/build-in-arch.sh
           bash -n packaging/push-aur.sh
           bash -n packaging/install
+          sh -n packaging/get.sh
           desktop-file-validate packaging/retention-controls.desktop
 
       - name: Test
