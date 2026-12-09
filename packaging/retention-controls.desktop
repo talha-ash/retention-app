@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Retention
+GenericName=Review cards
+Comment=Review due cards
+Exec=/usr/bin/systemctl --user start --no-block retention-popup.service
+Icon=retention-popup
+Terminal=false
+Categories=Education;
+StartupNotify=false
+StartupWMClass=retention-controls
