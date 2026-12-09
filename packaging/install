@@ -10,10 +10,10 @@ for file in retention-popup retention-controls.desktop retention-popup.svg reten
   fi
 done
 
-sudo command install -Dm755 "$here/retention-popup" /usr/bin/retention-popup
-sudo command install -Dm644 "$here/retention-controls.desktop" /usr/share/applications/retention-controls.desktop
-sudo command install -Dm644 "$here/retention-popup.svg" /usr/share/icons/hicolor/scalable/apps/retention-popup.svg
-sudo command install -Dm644 "$here/retention-popup.service" /usr/lib/systemd/user/retention-popup.service
+sudo install -Dm755 "$here/retention-popup" /usr/bin/retention-popup
+sudo install -Dm644 "$here/retention-controls.desktop" /usr/share/applications/retention-controls.desktop
+sudo install -Dm644 "$here/retention-popup.svg" /usr/share/icons/hicolor/scalable/apps/retention-popup.svg
+sudo install -Dm644 "$here/retention-popup.service" /usr/lib/systemd/user/retention-popup.service
 sudo systemctl --global enable retention-popup.service
 if command -v gtk-update-icon-cache >/dev/null; then
   sudo gtk-update-icon-cache -f /usr/share/icons/hicolor >/dev/null
