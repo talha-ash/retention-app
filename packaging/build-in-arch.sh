@@ -16,11 +16,13 @@ install -Dm755 "$CARGO_TARGET_DIR/release/retention-popup" "$stage/retention-pop
 install -Dm644 packaging/retention-controls.desktop "$stage/retention-controls.desktop"
 install -Dm644 packaging/retention-popup.svg "$stage/retention-popup.svg"
 install -Dm644 packaging/retention-popup.service "$stage/retention-popup.service"
+install -Dm755 packaging/install "$stage/install"
 
 tar -I zstd -cf retention-popup-x86_64.tar.zst -C "$stage" \
   retention-popup \
   retention-controls.desktop \
   retention-popup.svg \
-  retention-popup.service
+  retention-popup.service \
+  install
 sha256sum retention-popup-x86_64.tar.zst > retention-popup-x86_64.tar.zst.sha256
 rm -rf "$stage"
