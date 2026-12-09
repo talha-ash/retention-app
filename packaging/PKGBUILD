@@ -1,0 +1,36 @@
+# Maintainer: talha-ash
+# The release workflow rewrites pkgver and sha256sums, then pushes this file
+# to the AUR. The copy in the app repo stays a template until that runs.
+
+pkgname=retention-popup-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Spaced-repetition review popup for Omarchy'
+arch=('x86_64')
+url='https://github.com/talha-ash/retention-app'
+license=('LicenseRef-unknown')
+provides=('retention-popup')
+conflicts=('retention-popup')
+depends=(
+  'gcc-libs'
+  'glibc'
+  'wayland'
+  'libxkbcommon'
+  'vulkan-icd-loader'
+  'vulkan-driver'
+  'dbus'
+  'fontconfig'
+  'ttf-font'
+  'xdg-desktop-portal'
+)
+options=('!strip' '!debug')
+install=retention-popup.install
+source=("https://github.com/talha-ash/retention-app/releases/download/v${pkgver}/retention-popup-x86_64.tar.zst")
+sha256sums=('SKIP')
+
+package() {
+  install -Dm755 retention-popup "$pkgdir/usr/bin/retention-popup"
+  install -Dm644 retention-controls.desktop "$pkgdir/usr/share/applications/retention-controls.desktop"
+  install -Dm644 retention-popup.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/retention-popup.svg"
+  install -Dm644 retention-popup.service "$pkgdir/usr/lib/systemd/user/retention-popup.service"
+}

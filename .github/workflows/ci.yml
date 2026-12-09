@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libwayland-dev desktop-file-utils
+
+      - name: Check package files
+        run: |
+          bash -n packaging/build-in-arch.sh
+          bash -n packaging/push-aur.sh
+          desktop-file-validate packaging/retention-controls.desktop
+
+      - name: Test
+        run: cargo test --locked
+        env:
+          CARGO_TERM_COLOR: always
