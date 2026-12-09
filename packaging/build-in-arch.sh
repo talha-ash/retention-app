@@ -4,7 +4,7 @@
 # AUR packages, so the build host is current Arch.
 set -euo pipefail
 
-pacman -Syu --noconfirm --needed base-devel rust wayland pkgconf zstd
+pacman -Syu --noconfirm --needed base-devel rust wayland libxkbcommon pkgconf zstd
 
 export CARGO_TARGET_DIR=/tmp/retention-target
 export CARGO_TERM_COLOR=always
