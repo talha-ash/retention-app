@@ -1,5 +1,6 @@
 #!/bin/bash
 # Install or replace Retention from this unpacked release archive.
+# Notes in $XDG_DATA_HOME/retention, or ~/.local/share/retention, are left in place.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -9,6 +10,32 @@ for file in retention-popup retention-controls.desktop retention-popup.svg reten
     exit 1
   fi
 done
+
+# Files this installer owns. The notes directory is not one of them.
+owned=(
+  /usr/bin/retention-popup
+  /usr/share/applications/retention-controls.desktop
+  /usr/share/icons/hicolor/scalable/apps/retention-popup.svg
+  /usr/lib/systemd/user/retention-popup.service
+)
+
+updating=0
+for path in "${owned[@]}"; do
+  if [[ -e "$path" ]]; then
+    updating=1
+    break
+  fi
+done
+
+if systemctl --user is-active --quiet retention-popup.service; then
+  systemctl --user stop retention-popup.service
+fi
+if [[ -f /usr/lib/systemd/user/retention-popup.service ]]; then
+  sudo systemctl --global disable retention-popup.service
+fi
+if [[ "$updating" -eq 1 ]]; then
+  sudo rm -f "${owned[@]}"
+fi
 
 sudo install -Dm755 "$here/retention-popup" /usr/bin/retention-popup
 sudo install -Dm644 "$here/retention-controls.desktop" /usr/share/applications/retention-controls.desktop
@@ -20,10 +47,9 @@ if command -v gtk-update-icon-cache >/dev/null; then
 fi
 
 systemctl --user daemon-reload
-if systemctl --user is-active --quiet retention-popup.service; then
-  systemctl --user restart retention-popup.service
-  echo "Updated Retention and restarted it."
+systemctl --user start retention-popup.service
+if [[ "$updating" -eq 1 ]]; then
+  echo "Updated Retention and started it. Your notes were left in place."
 else
-  systemctl --user start retention-popup.service
   echo "Installed Retention and started it."
 fi
