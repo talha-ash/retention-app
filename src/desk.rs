@@ -59,7 +59,7 @@ pub enum DeskInput<Id> {
     Background,
     /// Tray Open or a left click.
     Foreground,
-    /// CloseRequested.
+    /// The window closed.
     Close(Id),
     /// The startup layer was seen. Store its id once.
     ShellSeen(Id),
@@ -72,7 +72,6 @@ pub enum DeskEffect<Id> {
     OpenWindow,
     CloseWindow(Id),
     RemoveShell(Id),
-    Exit,
     /// The tray is down. Do not hide the window.
     Refuse,
 }
@@ -115,10 +114,7 @@ pub fn step<Id: Copy + Eq>(
         }
         (Phase::Shown(id), DeskInput::Foreground) => Phase::Shown(id),
         (Phase::Opening(id), DeskInput::Foreground) => Phase::Opening(id),
-        (Phase::Shown(id), DeskInput::Close(closed)) if id == closed => {
-            effects.push(DeskEffect::Exit);
-            Phase::Shown(id)
-        }
+        (Phase::Shown(id), DeskInput::Close(closed)) if id == closed => Phase::Hidden,
         (Phase::Hidden, DeskInput::Close(_)) => Phase::Hidden,
         (Phase::Opening(open), DeskInput::Close(closed)) if open == closed => Phase::Absent,
         (phase, DeskInput::ShellSeen(id)) => {
@@ -278,14 +274,13 @@ mod tests {
     }
 
     #[test]
-    fn close_on_the_shown_desk_exits_and_stays_shown() {
-        expect(
-            at(Phase::Shown(4)),
-            DeskInput::Close(4),
-            true,
-            Phase::Shown(4),
-            &[DeskEffect::Exit],
-        );
+    fn close_on_the_shown_desk_hides_it_so_the_tray_can_open_it() {
+        let (hidden, effects) = step(at(Phase::Shown(4)), DeskInput::Close(4), true);
+        assert_eq!(hidden.phase(), Phase::Hidden);
+        assert!(effects.is_empty());
+        let (next, effects) = step(hidden, DeskInput::Foreground, true);
+        assert_eq!(next.phase(), Phase::Absent);
+        assert_eq!(effects, vec![DeskEffect::OpenWindow]);
     }
 
     #[test]
