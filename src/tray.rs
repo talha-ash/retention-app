@@ -22,7 +22,7 @@ pub enum TrayEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Face {
-    Running,
+    Running { next_in: Option<i64> },
     Paused,
     Asking { count: usize, library: String },
 }
@@ -106,7 +106,7 @@ fn serve(
     // and attach when the watcher appears, instead of exiting at login.
     let handle = match (RetentionTray {
         events,
-        face: Face::Running,
+        face: Face::Running { next_in: None },
     })
     .assume_sni_available(true)
     .spawn()
@@ -165,20 +165,24 @@ impl Tray for RetentionTray {
 
     fn tool_tip(&self) -> ToolTip {
         let description = match self.face {
-            Face::Running => "Open, pause, or quit",
+            Face::Running { .. } => "Open, pause, or quit",
             Face::Paused | Face::Asking { .. } => "Cards are paused",
         };
         ToolTip {
-            title: "Retention".into(),
+            title: countdown(&self.face).unwrap_or_else(|| "Retention".into()),
             description: description.into(),
             ..ToolTip::default()
         }
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let mut items = vec![item("Open", TrayEvent::Open)];
+        let mut items = Vec::new();
+        if let Some(label) = countdown(&self.face) {
+            items.push(disabled(label));
+        }
+        items.push(item("Open", TrayEvent::Open));
         match &self.face {
-            Face::Running => items.push(item("Pause", TrayEvent::Pause)),
+            Face::Running { .. } => items.push(item("Pause", TrayEvent::Pause)),
             Face::Paused => items.push(item("Resume", TrayEvent::Resume)),
             Face::Asking { count, library } => {
                 items.push(item(
@@ -206,6 +210,36 @@ fn item(label: &str, event: TrayEvent) -> MenuItem<RetentionTray> {
         ..StandardItem::default()
     }
     .into()
+}
+
+fn disabled(label: String) -> MenuItem<RetentionTray> {
+    StandardItem {
+        label,
+        enabled: false,
+        activate: Box::new(|_tray| {}),
+        ..StandardItem::default()
+    }
+    .into()
+}
+
+fn countdown(face: &Face) -> Option<String> {
+    match face {
+        Face::Running {
+            next_in: Some(secs),
+        } if *secs > 0 => Some(wait_text(*secs)),
+        _ => None,
+    }
+}
+
+fn wait_text(secs: i64) -> String {
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    if hours == 0 {
+        format!("Next card in {minutes}:{seconds:02}")
+    } else {
+        format!("Next card in {hours}:{minutes:02}:{seconds:02}")
+    }
 }
 
 fn disk() -> ksni::Icon {
@@ -260,7 +294,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded();
         let mut tray = RetentionTray {
             events: tx,
-            face: Face::Running,
+            face: Face::Running { next_in: None },
         };
         assert_eq!(tray.id(), "retention-popup");
         assert_eq!(tray.title(), "Retention");
@@ -279,6 +313,71 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(TrayEvent::Pause));
         assert_eq!(rx.try_recv(), Ok(TrayEvent::Quit));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn running_wait_is_the_tooltip_title_and_a_disabled_row() {
+        let (tx, mut rx) = mpsc::unbounded();
+        let mut tray = RetentionTray {
+            events: tx,
+            face: Face::Running { next_in: Some(65) },
+        };
+        assert_eq!(tray.tool_tip().title, "Next card in 1:05");
+        assert_eq!(tray.tool_tip().description, "Open, pause, or quit");
+        let mut menu = tray.menu();
+        let MenuItem::Standard(first) = menu.remove(0) else {
+            panic!("standard item");
+        };
+        assert!(!first.enabled);
+        assert_eq!(first.label, "Next card in 1:05");
+        (first.activate)(&mut tray);
+        assert!(rx.try_recv().is_err());
+        let labels: Vec<_> = menu
+            .into_iter()
+            .map(|item| {
+                let MenuItem::Standard(item) = item else {
+                    panic!("standard item");
+                };
+                let label = item.label.clone();
+                (item.activate)(&mut tray);
+                label
+            })
+            .collect();
+        assert_eq!(labels, vec!["Open", "Pause", "Quit"]);
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Open));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Pause));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Quit));
+        assert!(rx.try_recv().is_err());
+
+        tray.face = Face::Running {
+            next_in: Some(3661),
+        };
+        assert_eq!(tray.tool_tip().title, "Next card in 1:01:01");
+        assert_eq!(tray.tool_tip().description, "Open, pause, or quit");
+        let menu = tray.menu();
+        let MenuItem::Standard(hour) = &menu[0] else {
+            panic!("standard item");
+        };
+        assert_eq!(hour.label, "Next card in 1:01:01");
+        assert!(!hour.enabled);
+    }
+
+    #[test]
+    fn running_without_a_wait_has_no_timer_row() {
+        for face in [
+            Face::Running { next_in: Some(0) },
+            Face::Running { next_in: None },
+        ] {
+            let (tx, mut rx) = mpsc::unbounded();
+            let mut tray = RetentionTray { events: tx, face };
+            assert_eq!(tray.tool_tip().title, "Retention");
+            assert_eq!(tray.tool_tip().description, "Open, pause, or quit");
+            assert_eq!(activate_labels(&mut tray), vec!["Open", "Pause", "Quit"]);
+            assert_eq!(rx.try_recv(), Ok(TrayEvent::Open));
+            assert_eq!(rx.try_recv(), Ok(TrayEvent::Pause));
+            assert_eq!(rx.try_recv(), Ok(TrayEvent::Quit));
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

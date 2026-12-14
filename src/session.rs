@@ -80,6 +80,24 @@ impl Window {
     pub const fn end(self) -> i32 {
         self.end
     }
+
+    pub(crate) fn earliest_in_window(self, unix: i64, offset: i64) -> i64 {
+        let day = 86_400i64;
+        let local = unix.saturating_add(offset);
+        let sec = local.rem_euclid(day);
+        let start = i64::from(self.start) * 60;
+        let end = i64::from(self.end) * 60;
+        if (start..end).contains(&sec) {
+            return unix;
+        }
+        let day_start = local.saturating_sub(sec);
+        let target = if sec < start {
+            day_start.saturating_add(start)
+        } else {
+            day_start.saturating_add(day).saturating_add(start)
+        };
+        target.saturating_sub(offset)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -250,6 +268,24 @@ impl Session {
             ord: card.ord,
             due_unix: card.due_unix,
         })
+    }
+
+    pub fn earliest_review(&self, not_before: Unix, offset: i64) -> Option<Unix> {
+        let mut best: Option<i64> = None;
+        for deck in &self.decks {
+            for card in &deck.cards {
+                if card.due_unix.get() == i64::MAX {
+                    continue;
+                }
+                let ready = not_before
+                    .get()
+                    .max(card.due_unix.get())
+                    .max(deck.next_allowed.get());
+                let at = deck.window.earliest_in_window(ready, offset);
+                best = Some(best.map_or(at, |have| have.min(at)));
+            }
+        }
+        best.map(Unix::new)
     }
 
     /// Puts `(guid, ord)` on the deck so the first grade can land. The due time is the scheduled one.
