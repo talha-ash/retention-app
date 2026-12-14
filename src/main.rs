@@ -1629,6 +1629,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closing_the_window_reaches_the_desk() {
+        let id = iced::window::Id::unique();
+        let event = iced::Event::Window(iced::window::Event::Closed);
+        match listen(event, iced::event::Status::Ignored, id) {
+            Some(Message::CloseRequested(got)) => assert_eq!(got, id),
+            other => panic!("closed window was not a close message: {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_file_uri_becomes_a_path() {
         let plain = ashpd::Uri::parse("file:///home/x/notes.csv").unwrap();
         assert_eq!(path_from_uri(&plain).unwrap(), PathBuf::from("/home/x/notes.csv"));

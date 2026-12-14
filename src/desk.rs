@@ -278,14 +278,13 @@ mod tests {
     }
 
     #[test]
-    fn close_on_the_shown_desk_exits_and_stays_shown() {
-        expect(
-            at(Phase::Shown(4)),
-            DeskInput::Close(4),
-            true,
-            Phase::Shown(4),
-            &[DeskEffect::Exit],
-        );
+    fn close_on_the_shown_desk_hides_it_so_the_tray_can_open_it() {
+        let (hidden, effects) = step(at(Phase::Shown(4)), DeskInput::Close(4), true);
+        assert_eq!(hidden.phase(), Phase::Hidden);
+        assert!(effects.is_empty());
+        let (next, effects) = step(hidden, DeskInput::Foreground, true);
+        assert_eq!(next.phase(), Phase::Absent);
+        assert_eq!(effects, vec![DeskEffect::OpenWindow]);
     }
 
     #[test]
