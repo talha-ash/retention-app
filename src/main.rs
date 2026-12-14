@@ -45,9 +45,9 @@ fn boot_stream() -> impl iced::futures::Stream<Item = Message> + Send + 'static 
 fn listen(event: iced::Event, _: iced::event::Status, id: iced::window::Id) -> Option<Message> {
     match event {
         iced::Event::Window(iced::window::Event::Opened { .. }) => Some(Message::Opened(id)),
-        iced::Event::Window(iced::window::Event::CloseRequested) => {
-            Some(Message::CloseRequested(id))
-        }
+        iced::Event::Window(
+            iced::window::Event::CloseRequested | iced::window::Event::Closed,
+        ) => Some(Message::CloseRequested(id)),
         _ => None,
     }
 }
@@ -681,7 +681,6 @@ impl App {
                 desk::DeskEffect::RemoveShell(id) => {
                     tasks.push(Task::done(Message::RemoveWindow(id)));
                 }
-                desk::DeskEffect::Exit => tasks.push(iced::exit()),
                 desk::DeskEffect::Refuse => {
                     refused = true;
                     self.editor.set_status("Tray is not available");

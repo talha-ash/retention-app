@@ -59,7 +59,7 @@ pub enum DeskInput<Id> {
     Background,
     /// Tray Open or a left click.
     Foreground,
-    /// CloseRequested.
+    /// The window closed.
     Close(Id),
     /// The startup layer was seen. Store its id once.
     ShellSeen(Id),
@@ -72,7 +72,6 @@ pub enum DeskEffect<Id> {
     OpenWindow,
     CloseWindow(Id),
     RemoveShell(Id),
-    Exit,
     /// The tray is down. Do not hide the window.
     Refuse,
 }
@@ -115,10 +114,7 @@ pub fn step<Id: Copy + Eq>(
         }
         (Phase::Shown(id), DeskInput::Foreground) => Phase::Shown(id),
         (Phase::Opening(id), DeskInput::Foreground) => Phase::Opening(id),
-        (Phase::Shown(id), DeskInput::Close(closed)) if id == closed => {
-            effects.push(DeskEffect::Exit);
-            Phase::Shown(id)
-        }
+        (Phase::Shown(id), DeskInput::Close(closed)) if id == closed => Phase::Hidden,
         (Phase::Hidden, DeskInput::Close(_)) => Phase::Hidden,
         (Phase::Opening(open), DeskInput::Close(closed)) if open == closed => Phase::Absent,
         (phase, DeskInput::ShellSeen(id)) => {
