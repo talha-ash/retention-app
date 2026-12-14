@@ -311,6 +311,7 @@ impl Review {
     }
 
     fn roll_day(&mut self, now: i64, offset: i64) {
+        self.last_popup = popup_after_roll(self.last_popup, self.today_day.as_deref(), now, offset);
         let day = civil_day(now, offset);
         if self.today_day.as_ref().is_some_and(|stored| stored.as_str() > day.as_str()) {
             self.today_bad = true;
@@ -324,7 +325,6 @@ impl Review {
         if self.today_day.is_some() {
             self.today_count = 0;
             self.next_is_new = true;
-            self.last_popup = None;
             self.pending_back = None;
             self.today_day = Some(day.clone());
             if let Some(loaded) = self.session.as_ref() {
@@ -464,7 +464,7 @@ impl Review {
         self.hold.phase() == crate::pause::Phase::Draining
     }
 
-    pub fn tray_face(&self) -> crate::tray::Face {
+    pub fn tray_face(&self, now: i64, offset: i64) -> crate::tray::Face {
         let library = self
             .hold
             .root_id()
@@ -475,7 +475,9 @@ impl Review {
                 count: self.hold.remaining(),
                 library,
             },
-            crate::pause::Phase::Running => crate::tray::Face::Running,
+            crate::pause::Phase::Running => crate::tray::Face::Running {
+                next_in: self.next_in(now, offset),
+            },
             crate::pause::Phase::Paused
             | crate::pause::Phase::Draining
             | crate::pause::Phase::Corrupt => crate::tray::Face::Paused,
@@ -1653,6 +1655,202 @@ fn windows_overlap(start: i32, end: i32, window: session::Window) -> bool {
     library.start() < window.end() && window.start() < library.end()
 }
 
+impl Review {
+    fn next_in(&self, now: i64, offset: i64) -> Option<i64> {
+        let open_at = self.next_open_unix(now, offset)?;
+        (open_at > now).then_some(open_at.saturating_sub(now))
+    }
+
+    fn next_open_unix(&self, now: i64, offset: i64) -> Option<i64> {
+        let loaded = self.session.as_ref()?;
+        let floor = gap_floor(
+            now,
+            offset,
+            self.last_popup,
+            self.today_day.as_deref(),
+            loaded.rules.gap_secs,
+        );
+        let review_at = loaded
+            .session
+            .earliest_review(session::Unix::new(floor), offset)
+            .map(|unix| unix.get());
+        let fresh_at = self.earliest_fresh(loaded, floor, offset);
+        review_at.into_iter().chain(fresh_at).min()
+    }
+
+    fn earliest_fresh(&self, loaded: &Loaded, not_before: i64, offset: i64) -> Option<i64> {
+        let rules = &loaded.rules;
+        if rules.gap_secs <= 0 {
+            return None;
+        }
+        let library = session::Window::new(rules.start, rules.end)?;
+        let cap = ceiling(rules.start, rules.end, rules.gap_secs);
+        if cap == 0 {
+            return None;
+        }
+        let mut best: Option<i64> = None;
+        for item in &loaded.fresh {
+            let Some(at) = self.fresh_open_at(loaded, library, cap, item, not_before, offset) else {
+                continue;
+            };
+            best = Some(best.map_or(at, |have| have.min(at)));
+        }
+        best
+    }
+
+    fn fresh_open_at(
+        &self,
+        loaded: &Loaded,
+        library: session::Window,
+        cap: u32,
+        item: &Fresh,
+        not_before: i64,
+        offset: i64,
+    ) -> Option<i64> {
+        let first = overlap_at(not_before, offset, library, item.window)?;
+        match self.fresh_room(loaded, cap, item, first, offset) {
+            None => return None,
+            Some(true) => return Some(first),
+            Some(false) => {}
+        }
+        let next_day = next_midnight(first, offset);
+        if next_day <= not_before {
+            return None;
+        }
+        let second = overlap_at(next_day, offset, library, item.window)?;
+        self.fresh_room(loaded, cap, item, second, offset)
+            .unwrap_or(false)
+            .then_some(second)
+    }
+
+    fn fresh_room(
+        &self,
+        loaded: &Loaded,
+        cap: u32,
+        item: &Fresh,
+        at: i64,
+        offset: i64,
+    ) -> Option<bool> {
+        let pending = pending_on(at, offset, self.today_day.as_deref(), &self.pending_back);
+        let needed = places_needed(item, &loaded.fresh, pending)?;
+        let count = shown_count(at, offset, self.today_day.as_deref(), self.today_count);
+        let left = remaining(
+            loaded.rules.start,
+            loaded.rules.end,
+            loaded.rules.gap_secs,
+            at,
+            offset,
+        );
+        let places = left.min(cap.saturating_sub(count));
+        let ready = if needed >= 2 {
+            places >= 2 && left >= 2
+        } else {
+            places >= 1
+        };
+        Some(ready)
+    }
+}
+
+fn gap_floor(
+    now: i64,
+    offset: i64,
+    last_popup: Option<i64>,
+    today_day: Option<&str>,
+    gap_secs: i64,
+) -> i64 {
+    let Some(last) = popup_after_roll(last_popup, today_day, now, offset) else {
+        return now;
+    };
+    let gap_end = last.saturating_add(gap_secs.max(0));
+    if popup_after_roll(Some(last), today_day, gap_end, offset).is_some() {
+        return now.max(gap_end);
+    }
+    let drop = today_day.and_then(|stored| midnight_after(stored, offset));
+    now.max(drop.unwrap_or(gap_end))
+}
+
+fn popup_after_roll(
+    last_popup: Option<i64>,
+    today_day: Option<&str>,
+    now: i64,
+    offset: i64,
+) -> Option<i64> {
+    let day = civil_day(now, offset);
+    if today_day.is_some_and(|stored| stored > day.as_str()) {
+        return last_popup;
+    }
+    if today_day == Some(day.as_str()) {
+        return last_popup;
+    }
+    if today_day.is_some() {
+        return None;
+    }
+    last_popup
+}
+
+fn midnight_after(day: &str, offset: i64) -> Option<i64> {
+    let (year, month, day_of_month) = parse_civil_day(day)?;
+    let next = days_from_civil(year, month, day_of_month).saturating_add(1);
+    Some(next.saturating_mul(86_400).saturating_sub(offset))
+}
+
+fn overlap_at(
+    unix: i64,
+    offset: i64,
+    library: session::Window,
+    card: session::Window,
+) -> Option<i64> {
+    let start = library.start().max(card.start());
+    let end = library.end().min(card.end());
+    let window = session::Window::new(start, end)?;
+    Some(window.earliest_in_window(unix, offset))
+}
+
+fn places_needed(item: &Fresh, fresh: &[Fresh], pending: Option<&str>) -> Option<u32> {
+    let has_mate = fresh
+        .iter()
+        .any(|other| other.face.guid == item.face.guid && other.face.ord != item.face.ord);
+    if item.face.ord == 1 && has_mate {
+        return (pending == Some(item.face.guid.as_str())).then_some(1);
+    }
+    if item.face.ord == 0 && has_mate {
+        Some(2)
+    } else {
+        Some(1)
+    }
+}
+
+fn shown_count(now: i64, offset: i64, today_day: Option<&str>, today_count: u32) -> u32 {
+    match today_day {
+        Some(stored) if stored == civil_day(now, offset) => today_count,
+        Some(_) => 0,
+        None => today_count,
+    }
+}
+
+fn pending_on<'a>(
+    now: i64,
+    offset: i64,
+    today_day: Option<&str>,
+    pending: &'a Option<String>,
+) -> Option<&'a str> {
+    let pending = pending.as_deref()?;
+    match today_day {
+        Some(stored) if stored < civil_day(now, offset).as_str() => None,
+        _ => Some(pending),
+    }
+}
+
+fn next_midnight(unix: i64, offset: i64) -> i64 {
+    let day = 86_400i64;
+    let local = unix.saturating_add(offset);
+    let sec = local.rem_euclid(day);
+    local
+        .saturating_sub(sec)
+        .saturating_add(day)
+        .saturating_sub(offset)
+}
+
 fn pick_fresh(
     fresh: &[Fresh],
     minute: session::Minute,
@@ -1771,6 +1969,31 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
     (year as i32, month as u32, day as u32)
 }
 
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let mut year = i64::from(year);
+    let month = i64::from(month);
+    let day = i64::from(day);
+    if month <= 2 {
+        year -= 1;
+    }
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146097 + day_of_era - 719468
+}
+
+fn parse_civil_day(day: &str) -> Option<(i32, u32, u32)> {
+    if !day_text(day) {
+        return None;
+    }
+    Some((
+        day[0..4].parse().ok()?,
+        day[5..7].parse().ok()?,
+        day[8..10].parse().ok()?,
+    ))
+}
+
 pub(crate) fn local_minute(unix: i64, offset: i64) -> Option<session::Minute> {
     let minute = (unix + offset).rem_euclid(86_400) / 60;
     session::Minute::new(i32::try_from(minute).ok()?)
@@ -1877,6 +2100,84 @@ mod tests {
         assert_eq!(shown(&inherited, "fixture"), 55);
         let _ = std::fs::remove_dir_all(overridden);
         let _ = std::fs::remove_dir_all(inherited);
+    }
+
+    #[test]
+    fn tray_counts_the_root_gap_after_the_card_closes() {
+        let dir = import(
+            "fixture",
+            include_str!("../fixtures/basic.txt"),
+            ROOT_SECONDS,
+            None,
+        );
+        let mut review = Review::new();
+        assert!(review.load(&dir, "fixture"));
+        assert!(matches!(review.tick(NOW, 0), Tick::Open(_)));
+        review.dismiss();
+        assert_eq!(
+            review.tray_face(NOW, 0),
+            crate::tray::Face::Running { next_in: Some(5) }
+        );
+        assert!(matches!(review.tick(NOW + 4, 0), Tick::Wait));
+        assert_eq!(
+            review.tray_face(NOW + 4, 0),
+            crate::tray::Face::Running { next_in: Some(1) }
+        );
+        assert_eq!(
+            review.tray_face(NOW + 5, 0),
+            crate::tray::Face::Running { next_in: None }
+        );
+        assert!(matches!(review.tick(NOW + 5, 0), Tick::Open(_)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tray_counts_the_gap_while_the_card_stays_open() {
+        let dir = import(
+            "fixture",
+            include_str!("../fixtures/basic.txt"),
+            ROOT_SECONDS,
+            None,
+        );
+        let mut review = Review::new();
+        assert!(review.load(&dir, "fixture"));
+        assert!(matches!(review.tick(NOW, 0), Tick::Open(_)));
+        assert_eq!(
+            review.tray_face(NOW + 1, 0),
+            crate::tray::Face::Running { next_in: Some(4) }
+        );
+        assert!(matches!(review.tick(NOW + 1, 0), Tick::Hold(_)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tray_counts_down_to_the_deck_window() {
+        let decks = r#"[{"name":"Spanish::Verbs","delivery":{"start":100,"end":200,"gap":2}}]"#;
+        let dir = import(
+            "fixture",
+            include_str!("../fixtures/basic.txt"),
+            ROOT_SECONDS,
+            Some(decks),
+        );
+        let mut review = Review::new();
+        assert!(review.load(&dir, "fixture"));
+        assert!(matches!(review.tick(0, 0), Tick::Wait));
+        assert_eq!(
+            review.tray_face(0, 0),
+            crate::tray::Face::Running {
+                next_in: Some(100 * 60)
+            }
+        );
+        assert_eq!(
+            review.tray_face(100 * 60 - 1, 0),
+            crate::tray::Face::Running { next_in: Some(1) }
+        );
+        assert_eq!(
+            review.tray_face(100 * 60, 0),
+            crate::tray::Face::Running { next_in: None }
+        );
+        assert!(matches!(review.tick(100 * 60, 0), Tick::Open(_)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

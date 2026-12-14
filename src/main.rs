@@ -226,10 +226,11 @@ impl App {
         if let Some(id) = &chosen {
             editor.open_saved(id);
         }
+        let offset = startup_offset();
         let tray = tray::TrayHandle::start();
-        tray.set_face(review.tray_face());
+        tray.set_face(review.tray_face(unix_now(), offset));
         Self {
-            offset: startup_offset(),
+            offset,
             review,
             data,
             editor,
@@ -263,11 +264,14 @@ impl App {
                 Task::none()
             }
             Message::Tick => {
-                if self.review.blocks_corner() {
+                let task = if self.review.blocks_corner() {
                     self.on_tick()
                 } else {
                     self.open_due()
-                }
+                };
+                self.tray
+                    .set_face(self.review.tray_face(unix_now(), self.offset));
+                task
             },
             Message::ShowAnswer => {
                 let _ = self.review.reveal();
@@ -555,7 +559,8 @@ impl App {
     }
 
     fn sync_pause(&mut self, act: review::Act, now: i64) -> Task<Message> {
-        self.tray.set_face(self.review.tray_face());
+        self.tray
+            .set_face(self.review.tray_face(unix_now(), self.offset));
         if act.log {
             eprintln!("{}", self.review.pause_log(now));
         }
@@ -926,7 +931,8 @@ impl App {
             _ => None,
         };
         if self.review.study_now(deck.as_deref(), unix_now(), self.offset) {
-            self.tray.set_face(self.review.tray_face());
+            self.tray
+                .set_face(self.review.tray_face(unix_now(), self.offset));
             self.ensure_popup()
         } else {
             self.editor.set_status("No card to study.");
