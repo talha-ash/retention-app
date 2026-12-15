@@ -21,8 +21,15 @@ pub enum TrayEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Coming {
+    pub deck: String,
+    pub prompt: String,
+    pub in_secs: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Face {
-    Running { next_in: Option<i64> },
+    Running { coming: Vec<Coming> },
     Paused,
     Asking { count: usize, library: String },
 }
@@ -106,7 +113,7 @@ fn serve(
     // and attach when the watcher appears, instead of exiting at login.
     let handle = match (RetentionTray {
         events,
-        face: Face::Running { next_in: None },
+        face: Face::Running { coming: Vec::new() },
     })
     .assume_sni_available(true)
     .spawn()
@@ -177,8 +184,10 @@ impl Tray for RetentionTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut items = Vec::new();
-        if let Some(label) = countdown(&self.face) {
-            items.push(disabled(label));
+        if let Face::Running { coming } = &self.face {
+            for item in coming {
+                items.push(disabled(coming_text(item)));
+            }
         }
         items.push(item("Open", TrayEvent::Open));
         match &self.face {
@@ -224,21 +233,28 @@ fn disabled(label: String) -> MenuItem<RetentionTray> {
 
 fn countdown(face: &Face) -> Option<String> {
     match face {
-        Face::Running {
-            next_in: Some(secs),
-        } if *secs > 0 => Some(wait_text(*secs)),
+        Face::Running { coming } => coming.first().map(coming_text),
         _ => None,
     }
 }
 
-fn wait_text(secs: i64) -> String {
+fn coming_text(item: &Coming) -> String {
+    let when = if item.in_secs <= 0 {
+        "due".to_string()
+    } else {
+        format!("in {}", clock(item.in_secs))
+    };
+    format!("{} · {} {when}", item.deck, item.prompt)
+}
+
+fn clock(secs: i64) -> String {
     let hours = secs / 3600;
     let minutes = (secs % 3600) / 60;
     let seconds = secs % 60;
     if hours == 0 {
-        format!("Next card in {minutes}:{seconds:02}")
+        format!("{minutes}:{seconds:02}")
     } else {
-        format!("Next card in {hours}:{minutes:02}:{seconds:02}")
+        format!("{hours}:{minutes:02}:{seconds:02}")
     }
 }
 
@@ -294,7 +310,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded();
         let mut tray = RetentionTray {
             events: tx,
-            face: Face::Running { next_in: None },
+            face: Face::Running { coming: Vec::new() },
         };
         assert_eq!(tray.id(), "retention-popup");
         assert_eq!(tray.title(), "Retention");
@@ -315,21 +331,31 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    fn coming(deck: &str, prompt: &str, in_secs: i64) -> Coming {
+        Coming {
+            deck: deck.into(),
+            prompt: prompt.into(),
+            in_secs,
+        }
+    }
+
     #[test]
     fn running_wait_is_the_tooltip_title_and_a_disabled_row() {
         let (tx, mut rx) = mpsc::unbounded();
         let mut tray = RetentionTray {
             events: tx,
-            face: Face::Running { next_in: Some(65) },
+            face: Face::Running {
+                coming: vec![coming("Spanish", "hablar", 65)],
+            },
         };
-        assert_eq!(tray.tool_tip().title, "Next card in 1:05");
+        assert_eq!(tray.tool_tip().title, "Spanish · hablar in 1:05");
         assert_eq!(tray.tool_tip().description, "Open, pause, or quit");
         let mut menu = tray.menu();
         let MenuItem::Standard(first) = menu.remove(0) else {
             panic!("standard item");
         };
         assert!(!first.enabled);
-        assert_eq!(first.label, "Next card in 1:05");
+        assert_eq!(first.label, "Spanish · hablar in 1:05");
         (first.activate)(&mut tray);
         assert!(rx.try_recv().is_err());
         let labels: Vec<_> = menu
@@ -350,34 +376,50 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         tray.face = Face::Running {
-            next_in: Some(3661),
+            coming: vec![coming("Spanish", "hablar", 3661)],
         };
-        assert_eq!(tray.tool_tip().title, "Next card in 1:01:01");
+        assert_eq!(tray.tool_tip().title, "Spanish · hablar in 1:01:01");
         assert_eq!(tray.tool_tip().description, "Open, pause, or quit");
         let menu = tray.menu();
         let MenuItem::Standard(hour) = &menu[0] else {
             panic!("standard item");
         };
-        assert_eq!(hour.label, "Next card in 1:01:01");
+        assert_eq!(hour.label, "Spanish · hablar in 1:01:01");
         assert!(!hour.enabled);
+
+        tray.face = Face::Running {
+            coming: vec![
+                coming("Spanish", "hablar", 0),
+                coming("French", "parler", 65),
+            ],
+        };
+        assert_eq!(tray.tool_tip().title, "Spanish · hablar due");
+        let menu = tray.menu();
+        let MenuItem::Standard(due) = &menu[0] else {
+            panic!("standard item");
+        };
+        let MenuItem::Standard(later) = &menu[1] else {
+            panic!("standard item");
+        };
+        assert!(!due.enabled && !later.enabled);
+        assert_eq!(due.label, "Spanish · hablar due");
+        assert_eq!(later.label, "French · parler in 1:05");
     }
 
     #[test]
-    fn running_without_a_wait_has_no_timer_row() {
-        for face in [
-            Face::Running { next_in: Some(0) },
-            Face::Running { next_in: None },
-        ] {
-            let (tx, mut rx) = mpsc::unbounded();
-            let mut tray = RetentionTray { events: tx, face };
-            assert_eq!(tray.tool_tip().title, "Retention");
-            assert_eq!(tray.tool_tip().description, "Open, pause, or quit");
-            assert_eq!(activate_labels(&mut tray), vec!["Open", "Pause", "Quit"]);
-            assert_eq!(rx.try_recv(), Ok(TrayEvent::Open));
-            assert_eq!(rx.try_recv(), Ok(TrayEvent::Pause));
-            assert_eq!(rx.try_recv(), Ok(TrayEvent::Quit));
-            assert!(rx.try_recv().is_err());
-        }
+    fn running_without_a_card_has_no_timer_row() {
+        let (tx, mut rx) = mpsc::unbounded();
+        let mut tray = RetentionTray {
+            events: tx,
+            face: Face::Running { coming: Vec::new() },
+        };
+        assert_eq!(tray.tool_tip().title, "Retention");
+        assert_eq!(tray.tool_tip().description, "Open, pause, or quit");
+        assert_eq!(activate_labels(&mut tray), vec!["Open", "Pause", "Quit"]);
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Open));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Pause));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::Quit));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

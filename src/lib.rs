@@ -4,8 +4,13 @@ mod format;
 mod memory;
 mod merge;
 mod model;
+mod schedule;
 
 pub use delivery::{DeckDelivery, Delivery, DueCard, Gap, Show, Window, per_deck_shows};
+pub use schedule::{
+    DeckRecord, DeckSchedule, InheritedHours, hours_from_root, inherited_gap, parse_decks,
+    render_decks,
+};
 pub use disk::{
     DiskError, DueUpdate, MemoryRow, Root, export_apkg, export_text, import_apkg, import_text,
     load_library_notes, map_notes, memory_rows, open_root, publish_library, retain_notes,

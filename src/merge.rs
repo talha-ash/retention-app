@@ -195,11 +195,10 @@ pub fn effects(
                 }
             }
         };
-        let deck_name = row
+        let deck_name = form
             .deck
-            .as_ref()
-            .map(|deck| deck.as_str().to_string())
-            .or_else(|| form.deck.clone());
+            .clone()
+            .or_else(|| row.deck.as_ref().map(|deck| deck.as_str().to_string()));
         let Some(deck_name) = deck_name else {
             out.push(RowEffect::Prompt {
                 reason: format!("record {} needs a deck", row.record),

@@ -4,16 +4,10 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, params};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeliveryChoice {
-    Inherit,
-    Override { start: i64, end: i64, gap: i64 },
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeckRow {
     pub name: String,
-    pub delivery: DeliveryChoice,
+    pub schedule: retention_popup::DeckSchedule,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +62,7 @@ pub enum Error {
     BadFileName,
     Failed,
     Exists,
+    Full,
 }
 
 pub struct Catalog {
@@ -117,7 +112,7 @@ impl Catalog {
         if !self.roots.iter().any(|have| have == id) {
             return Err(Error::MissingRoot);
         }
-        let decks = read_decks(&self.data_dir.join("roots").join(id).join("decks.json"))?;
+        let decks = read_decks(&self.data_dir.join("roots").join(id))?;
         self.open = Some(id.to_string());
         self.decks = decks;
         self.refresh_notes();
@@ -130,53 +125,47 @@ impl Catalog {
         let mut decks = self.decks.clone();
         decks.push(DeckRow {
             name: name.clone(),
-            delivery: DeliveryChoice::Inherit,
+            schedule: retention_popup::DeckSchedule::stopped(),
         });
         self.write_decks(&decks)?;
         self.decks = decks;
         Ok(name)
     }
 
-    pub fn set_inherit(&mut self, deck: &str) -> Result<(), Error> {
+    pub fn set_hours(&mut self, deck: &str, start: i64, end: i64, gap: i64) -> Result<(), Error> {
         self.open.as_ref().ok_or(Error::MissingRoot)?;
+        checked_window(start, end, gap)?;
         let mut decks = self.decks.clone();
         let row = decks
             .iter_mut()
             .find(|row| row.name == deck)
             .ok_or(Error::MissingDeck)?;
-        row.delivery = DeliveryChoice::Inherit;
+        row.schedule.start = start;
+        row.schedule.end = end;
+        row.schedule.gap = gap;
         self.write_decks(&decks)?;
         self.decks = decks;
         Ok(())
     }
 
-    pub fn set_override(
-        &mut self,
-        deck: &str,
-        start: i64,
-        end: i64,
-        gap: i64,
-    ) -> Result<(), Error> {
+    pub fn set_on(&mut self, deck: &str, on: bool) -> Result<(), Error> {
         self.open.as_ref().ok_or(Error::MissingRoot)?;
-        if !self.decks.iter().any(|row| row.name == deck) {
-            return Err(Error::MissingDeck);
-        }
-        let (start_i, end_i, gap_i) = (
-            i32::try_from(start).map_err(|_| Error::BadWindow)?,
-            i32::try_from(end).map_err(|_| Error::BadWindow)?,
-            i32::try_from(gap).map_err(|_| Error::BadWindow)?,
-        );
-        if retention_popup::Window::new(start_i, end_i).is_none()
-            || retention_popup::Gap::new(gap_i).is_none()
-        {
-            return Err(Error::BadWindow);
+        if on {
+            let running = self
+                .decks
+                .iter()
+                .filter(|row| row.schedule.on && row.name != deck)
+                .count();
+            if running >= 4 {
+                return Err(Error::Full);
+            }
         }
         let mut decks = self.decks.clone();
         let row = decks
             .iter_mut()
             .find(|row| row.name == deck)
             .ok_or(Error::MissingDeck)?;
-        row.delivery = DeliveryChoice::Override { start, end, gap };
+        row.schedule.on = on;
         self.write_decks(&decks)?;
         self.decks = decks;
         Ok(())
@@ -204,7 +193,6 @@ impl Catalog {
         for note in retention_popup::load_library_notes(&root).map_err(|err| err.to_string())? {
             library.insert(note, None);
         }
-        let rules = self.root_rules().map_err(|_| "Choose a library first.".to_string())?;
         let mut known: Vec<String> = self.decks.iter().map(|deck| deck.name.clone()).collect();
         let mut files = Vec::new();
         for (index, path) in paths.iter().enumerate() {
@@ -238,13 +226,7 @@ impl Catalog {
                             .ok_or_else(|| "Choose a deck first.".to_string())?;
                     }
                     match retention_popup::apply_notes(&mut library, note) {
-                        Ok(effect) => record_effect(
-                            &mut report,
-                            &mut known,
-                            &self.decks,
-                            &rules,
-                            effect,
-                        ),
+                        Ok(effect) => record_effect(&mut report, &mut known, &self.decks, effect),
                         Err(err) => return Err(format!("{name}: {err}")),
                     }
                 }
@@ -274,7 +256,7 @@ impl Catalog {
                 let rows = retention_popup::effects(&mut library, &sheet, &form)
                     .map_err(|err| format!("{name}: {err}"))?;
                 for effect in rows {
-                    record_effect(&mut report, &mut known, &self.decks, &rules, effect);
+                    record_effect(&mut report, &mut known, &self.decks, effect);
                 }
             }
             files.push(report);
@@ -289,7 +271,7 @@ impl Catalog {
             }
             decks.push(DeckRow {
                 name: name.clone(),
-                delivery: DeliveryChoice::Inherit,
+                schedule: retention_popup::DeckSchedule::stopped(),
             });
         }
         let can_confirm = files.iter().all(|file| !file.refused);
@@ -309,7 +291,7 @@ impl Catalog {
         let root = retention_popup::open_root(&self.data_dir, &id).map_err(|err| err.to_string())?;
         retention_popup::publish_library(&root, &plan.notes, &plan.decks_json)
             .map_err(|err| err.to_string())?;
-        self.decks = read_decks(&self.data_dir.join("roots").join(id).join("decks.json"))
+        self.decks = read_decks(&self.data_dir.join("roots").join(id))
             .map_err(|_| "The deck list could not be read.".to_string())?;
         self.refresh_notes();
         Ok(())
@@ -596,15 +578,15 @@ fn record_effect(
     report: &mut FileReport,
     known: &mut Vec<String>,
     decks: &[DeckRow],
-    rules: &RootRules,
     effect: retention_popup::RowEffect,
 ) {
     match effect {
         retention_popup::RowEffect::Add { deck, seq, record } => {
             report.added += 1;
-            let created = note_deck(report, known, decks, rules, &deck);
+            let created = note_deck(report, known, decks, &deck);
             let hours = if created {
-                hours_text(&DeliveryChoice::Inherit, rules)
+                let stopped = retention_popup::DeckSchedule::stopped();
+                format!("{}–{}", clock(stopped.start), clock(stopped.end))
             } else {
                 String::new()
             };
@@ -638,14 +620,6 @@ fn record_effect(
     }
 }
 
-fn hours_text(delivery: &DeliveryChoice, rules: &RootRules) -> String {
-    let (start, end) = match delivery {
-        DeliveryChoice::Inherit => (rules.start, rules.end),
-        DeliveryChoice::Override { start, end, .. } => (*start, *end),
-    };
-    format!("{}–{}", clock(start), clock(end))
-}
-
 fn clock(minute: i64) -> String {
     let minute = minute.clamp(0, 24 * 60);
     format!("{:02}:{:02}", minute / 60, minute % 60)
@@ -655,7 +629,6 @@ fn note_deck(
     report: &mut FileReport,
     known: &mut Vec<String>,
     decks: &[DeckRow],
-    rules: &RootRules,
     deck: &str,
 ) -> bool {
     let created = !known.iter().any(|name| name == deck);
@@ -663,101 +636,44 @@ fn note_deck(
         known.push(deck.to_string());
         report.created.push(deck.to_string());
     }
-    let overlaps = match decks.iter().find(|row| row.name == deck).map(|row| &row.delivery) {
-        Some(DeliveryChoice::Override { start, end, .. }) => *start < rules.end && rules.start < *end,
-        Some(DeliveryChoice::Inherit) | None => rules.start < rules.end,
-    };
-    if !overlaps && !report.silent.iter().any(|name| name == deck) {
+    let running = decks
+        .iter()
+        .find(|row| row.name == deck)
+        .is_some_and(|row| row.schedule.on);
+    if !running && !report.silent.iter().any(|name| name == deck) {
         report.silent.push(deck.to_string());
     }
     created
 }
 
-fn read_decks(path: &Path) -> Result<Vec<DeckRow>, Error> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => parse_decks(&text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(_) => Err(Error::Failed),
-    }
-}
-
-fn parse_decks(text: &str) -> Result<Vec<DeckRow>, Error> {
-    let conn = Connection::open_in_memory().map_err(|_| Error::Failed)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT
-                json_extract(value, '$.name'),
-                json_type(value, '$.delivery'),
-                json_extract(value, '$.delivery'),
-                json_extract(value, '$.delivery.start'),
-                json_extract(value, '$.delivery.end'),
-                json_extract(value, '$.delivery.gap')
-             FROM json_each(?1)",
-        )
-        .map_err(|_| Error::Failed)?;
-    let rows = stmt
-        .query_map(params![text], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            ))
+fn read_decks(dir: &Path) -> Result<Vec<DeckRow>, Error> {
+    let path = dir.join("decks.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(Error::Failed),
+    };
+    let root = std::fs::read_to_string(dir.join("root.json")).unwrap_or_default();
+    let inherited = retention_popup::hours_from_root(&root);
+    let records = retention_popup::parse_decks(&text, inherited).map_err(|_| Error::Failed)?;
+    Ok(records
+        .into_iter()
+        .map(|record| DeckRow {
+            name: record.name,
+            schedule: record.schedule,
         })
-        .map_err(|_| Error::Failed)?;
-    let mut decks = Vec::new();
-    for row in rows {
-        let (name, kind, raw, start, end, gap) = row.map_err(|_| Error::Failed)?;
-        let Some(name) = name.filter(|name| !name.is_empty()) else {
-            return Err(Error::Failed);
-        };
-        let delivery = match (kind.as_deref(), raw.as_deref(), start, end, gap) {
-            (Some("text"), Some("inherit"), _, _, _) => DeliveryChoice::Inherit,
-            (Some("object"), _, Some(start), Some(end), Some(gap)) => {
-                DeliveryChoice::Override { start, end, gap }
-            }
-            _ => return Err(Error::Failed),
-        };
-        decks.push(DeckRow { name, delivery });
-    }
-    Ok(decks)
+        .collect())
 }
 
 fn render_decks(decks: &[DeckRow]) -> String {
-    let parts: Vec<String> = decks
+    let records: Vec<retention_popup::DeckRecord> = decks
         .iter()
-        .map(|deck| {
-            let delivery = match deck.delivery {
-                DeliveryChoice::Inherit => r#""inherit""#.to_string(),
-                DeliveryChoice::Override { start, end, gap } => {
-                    format!(r#"{{"start":{start},"end":{end},"gap":{gap}}}"#)
-                }
-            };
-            format!(
-                r#"{{"name":"{}","delivery":{delivery}}}"#,
-                json_escape(&deck.name)
-            )
+        .map(|deck| retention_popup::DeckRecord {
+            name: deck.name.clone(),
+            schedule: deck.schedule.clone(),
         })
         .collect();
-    format!("[{}]", parts.join(","))
-}
-
-fn json_escape(value: &str) -> String {
-    let mut out = String::new();
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if ch.is_control() => out.push_str(&format!("\\u{:04x}", u32::from(ch))),
-            ch => out.push(ch),
-        }
-    }
-    out
+    retention_popup::render_decks(&records)
 }
 
 fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), Error> {
@@ -788,61 +704,89 @@ mod tests {
         catalog
     }
 
+    fn row(name: &str, on: bool, start: i64, end: i64, gap: i64) -> DeckRow {
+        DeckRow {
+            name: name.into(),
+            schedule: retention_popup::DeckSchedule { on, start, end, gap },
+        }
+    }
+
     #[test]
-    fn override_round_trip_returns_to_inherit() {
+    fn saving_hours_keeps_the_run_flag() {
         let dir = temp_dir();
         let mut catalog = Catalog::load(&dir);
         assert_eq!(catalog.create_root().unwrap(), "r1");
         assert_eq!(catalog.create_deck().unwrap(), "Deck");
-        assert_eq!(
-            catalog.decks(),
-            &[DeckRow {
-                name: "Deck".into(),
-                delivery: DeliveryChoice::Inherit,
-            }]
-        );
-        catalog.set_override("Deck", 540, 1080, 45).unwrap();
-        assert_eq!(
-            catalog.decks(),
-            &[DeckRow {
-                name: "Deck".into(),
-                delivery: DeliveryChoice::Override {
-                    start: 540,
-                    end: 1080,
-                    gap: 45,
-                },
-            }]
-        );
-        assert_eq!(reopen(&dir, "r1").decks(), catalog.decks());
-        catalog.set_inherit("Deck").unwrap();
-        assert_eq!(
-            catalog.decks(),
-            &[DeckRow {
-                name: "Deck".into(),
-                delivery: DeliveryChoice::Inherit,
-            }]
-        );
+        assert_eq!(catalog.decks(), &[row("Deck", false, 540, 1080, 45)]);
+        catalog.set_hours("Deck", 600, 900, 20).unwrap();
+        assert_eq!(catalog.decks(), &[row("Deck", false, 600, 900, 20)]);
+        catalog.set_on("Deck", true).unwrap();
+        catalog.set_hours("Deck", 540, 1080, 45).unwrap();
+        assert_eq!(catalog.decks(), &[row("Deck", true, 540, 1080, 45)]);
         assert_eq!(reopen(&dir, "r1").decks(), catalog.decks());
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn equal_window_stays_inherit() {
+    fn a_fifth_running_deck_stays_off() {
+        let dir = temp_dir();
+        let mut catalog = Catalog::load(&dir);
+        catalog.create_root().unwrap();
+        let mut names = Vec::new();
+        for _ in 0..5 {
+            names.push(catalog.create_deck().unwrap());
+        }
+        for name in &names[..4] {
+            catalog.set_on(name, true).unwrap();
+        }
+        assert_eq!(catalog.set_on(&names[4], true), Err(Error::Full));
+        assert!(!catalog.decks()[4].schedule.on);
+        assert_eq!(
+            catalog.decks().iter().filter(|deck| deck.schedule.on).count(),
+            4
+        );
+        assert_eq!(reopen(&dir, "r1").decks()[4].schedule.on, false);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_inherit_and_override_load_with_at_most_four_running() {
+        let dir = temp_dir();
+        let mut catalog = Catalog::load(&dir);
+        catalog.create_root().unwrap();
+        let root = dir.join("roots/r1");
+        std::fs::write(root.join("root.json"), r#"{"start":540,"end":1080,"gap_seconds":90}"#).unwrap();
+        std::fs::write(
+            root.join("decks.json"),
+            r#"[
+                {"name":"A","delivery":"inherit"},
+                {"name":"B","delivery":{"start":100,"end":200,"gap":2}},
+                {"name":"C","delivery":"inherit"},
+                {"name":"D","delivery":"inherit"},
+                {"name":"E","delivery":"inherit"}
+            ]"#,
+        )
+        .unwrap();
+        catalog.open("r1").unwrap();
+        assert_eq!(catalog.decks()[0], row("A", true, 540, 1080, 1));
+        assert_eq!(catalog.decks()[1], row("B", true, 100, 200, 2));
+        assert!(catalog.decks()[2].schedule.on && catalog.decks()[3].schedule.on);
+        assert_eq!(catalog.decks()[4], row("E", false, 540, 1080, 1));
+        assert_eq!(
+            catalog.decks().iter().filter(|deck| deck.schedule.on).count(),
+            4
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn equal_window_is_refused() {
         let dir = temp_dir();
         let mut catalog = Catalog::load(&dir);
         catalog.create_root().unwrap();
         catalog.create_deck().unwrap();
-        assert_eq!(
-            catalog.set_override("Deck", 540, 540, 45),
-            Err(Error::BadWindow)
-        );
-        assert_eq!(
-            catalog.decks(),
-            &[DeckRow {
-                name: "Deck".into(),
-                delivery: DeliveryChoice::Inherit,
-            }]
-        );
+        assert_eq!(catalog.set_hours("Deck", 540, 540, 45), Err(Error::BadWindow));
+        assert_eq!(catalog.decks(), &[row("Deck", false, 540, 1080, 45)]);
         assert_eq!(reopen(&dir, "r1").decks(), catalog.decks());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -857,13 +801,7 @@ mod tests {
         let text = std::fs::read_to_string(&exported).unwrap();
         assert!(text.contains("abc123XYZ0"));
         assert_eq!(exported, dir.join("exports/r1.txt"));
-        assert_eq!(
-            catalog.decks(),
-            &[DeckRow {
-                name: "Spanish::Verbs".into(),
-                delivery: DeliveryChoice::Inherit,
-            }]
-        );
+        assert_eq!(catalog.decks(), &[row("Spanish::Verbs", false, 540, 1080, 45)]);
         commit_file(&mut catalog, &dir, include_str!("../fixtures/basic.txt"));
         assert_eq!(catalog.decks().len(), 1);
         assert_eq!(catalog.decks()[0].name, "Spanish::Verbs");
@@ -871,14 +809,8 @@ mod tests {
         assert_eq!(
             catalog.decks(),
             &[
-                DeckRow {
-                    name: "Spanish::Verbs".into(),
-                    delivery: DeliveryChoice::Inherit,
-                },
-                DeckRow {
-                    name: "Deck".into(),
-                    delivery: DeliveryChoice::Inherit,
-                },
+                row("Spanish::Verbs", false, 540, 1080, 45),
+                row("Deck", false, 540, 1080, 45),
             ]
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -928,18 +860,9 @@ mod tests {
         let mut catalog = Catalog::load(&dir);
         catalog.create_root().unwrap();
         commit_file(&mut catalog, &dir, include_str!("../fixtures/basic.txt"));
-        catalog
-            .set_override("Spanish::Verbs", 600, 900, 20)
-            .unwrap();
+        catalog.set_hours("Spanish::Verbs", 600, 900, 20).unwrap();
         catalog.rename_deck("Spanish::Verbs", "Speech").unwrap();
-        assert_eq!(
-            catalog.decks()[0].delivery,
-            DeliveryChoice::Override {
-                start: 600,
-                end: 900,
-                gap: 20,
-            }
-        );
+        assert_eq!(catalog.decks()[0], row("Speech", false, 600, 900, 20));
         let text = std::fs::read_to_string(catalog.export_notes().unwrap()).unwrap();
         assert!(text.contains("abc123XYZ0"));
         assert!(text.contains("Speech"));
@@ -1064,21 +987,43 @@ mod tests {
     }
 
     #[test]
-    fn a_deck_outside_the_library_window_is_named_on_the_plan() {
+    fn an_off_deck_is_named_on_the_plan() {
         let dir = temp_dir();
         let mut catalog = Catalog::load(&dir);
         catalog.create_root().unwrap();
-        catalog.set_root_rules(540, 1080, 45).unwrap();
         catalog.create_deck().unwrap();
-        catalog.set_override("Deck", 0, 30, 5).unwrap();
         let path = dir.join("early.txt");
         std::fs::write(
             &path,
             "#separator:Tab\n#notetype:Basic\n#deck:Deck\n#columns:Front\tBack\none\ttwo\n",
         )
         .unwrap();
-        let plan = catalog.plan_import(&[path], &[], None).unwrap();
+        let plan = catalog.plan_import(&[path.clone()], &[], None).unwrap();
         assert_eq!(plan.files[0].silent, vec!["Deck".to_string()]);
+        catalog.set_on("Deck", true).unwrap();
+        let running = catalog.plan_import(&[path], &[], None).unwrap();
+        assert!(running.files[0].silent.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_text_row_that_names_another_deck_lands_in_the_open_deck() {
+        let dir = temp_dir();
+        let mut catalog = Catalog::load(&dir);
+        catalog.create_root().unwrap();
+        catalog.create_deck().unwrap();
+        let path = dir.join("row.txt");
+        std::fs::write(
+            &path,
+            "#separator:Tab\n#notetype:Basic\n#deck column:3\n#columns:Front\tBack\tDeck\nhola\tadios\tOther\n",
+        )
+        .unwrap();
+        let plan = catalog.plan_import(&[path], &[], Some("Deck")).unwrap();
+        assert!(plan.can_confirm);
+        assert!(plan.notes.iter().all(|note| note.deck.as_str() == "Deck"));
+        catalog.commit_import(&plan).unwrap();
+        assert!(catalog.notes().iter().all(|line| line.deck == "Deck"));
+        assert!(catalog.notes().iter().any(|line| line.prompt == "hola"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
