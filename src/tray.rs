@@ -238,13 +238,14 @@ fn disabled(label: String) -> MenuItem<RetentionTray> {
 }
 
 fn coming_text(item: &Coming) -> String {
-    let prompt = item
-        .prompt
-        .split(['\n', '\r'])
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    format!("{} · {prompt} · {}", item.deck, wait_label(item.in_secs))
+    let deck = if item.deck.chars().count() <= 8 {
+        item.deck.clone()
+    } else {
+        let mut short: String = item.deck.chars().take(7).collect();
+        short.push('…');
+        short
+    };
+    format!("{} · {deck}", wait_label(item.in_secs))
 }
 
 fn wait_label(in_secs: i64) -> String {
@@ -363,10 +364,10 @@ mod tests {
             &mut tray,
             &mut rx,
             &[
-                "Spanish · hablar · 1 min 5 sec",
-                "English Phrases · give up · 9 min 31 sec",
-                "French · parler · 1 min",
-                "German · sprechen · due now",
+                "1 min 5 sec · Spanish",
+                "9 min 31 sec · English…",
+                "1 min · French",
+                "due now · German",
             ],
         );
 
@@ -375,13 +376,13 @@ mod tests {
         };
         assert_eq!(tray.tool_tip().title, "Retention");
         assert_eq!(tray.tool_tip().description, "Open, pause, or quit");
-        assert_running_menu(&mut tray, &mut rx, &["Spanish · hablar · 1 hr 1 min"]);
+        assert_running_menu(&mut tray, &mut rx, &["1 hr 1 min · Spanish"]);
 
         tray.face = Face::Running {
             coming: vec![coming("Spanish", "hablar", 3631)],
         };
         assert_eq!(tray.tool_tip().title, "Retention");
-        assert_running_menu(&mut tray, &mut rx, &["Spanish · hablar · 1 hr"]);
+        assert_running_menu(&mut tray, &mut rx, &["1 hr · Spanish"]);
     }
 
     #[test]
