@@ -589,6 +589,7 @@ impl App {
             Stack::with_children([
                 Shader::new(smoke::Smoke {
                     time: self.smoke_time,
+                    last_grade: self.review.last_grade(),
                 })
                 .width(Length::Fill)
                 .height(Length::Fill)

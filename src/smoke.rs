@@ -1,21 +1,20 @@
-//! Bluish smoke ring around the quest card.
-//!
-//! wgpu is the GPU library iced already renders with. No particle crate can
-//! draw into that same pass, so the wisps are a small shader on that device.
-
 use iced::Rectangle;
 use iced::widget::shader::{self, Viewport};
 use iced::wgpu;
+
+use retention_popup::Grade;
 
 pub const PAD: f32 = 96.0;
 
 pub struct Smoke {
     pub time: f32,
+    pub last_grade: Option<Grade>,
 }
 
 #[derive(Debug)]
 pub struct Primitive {
     time: f32,
+    last_grade: Option<Grade>,
 }
 
 pub struct Pipeline {
@@ -31,6 +30,24 @@ struct Uniforms {
     time: f32,
     pad: f32,
     resolution: [f32; 2],
+    deep: [f32; 3],
+    _deep_align: f32,
+    bright: [f32; 3],
+    _bright_align: f32,
+}
+
+const _: () = assert!(std::mem::offset_of!(Uniforms, deep) == 16);
+const _: () = assert!(std::mem::offset_of!(Uniforms, bright) == 32);
+const _: () = assert!(std::mem::size_of::<Uniforms>() == 48);
+
+fn colors(grade: Option<Grade>) -> ([f32; 3], [f32; 3]) {
+    match grade {
+        None => ([0.16, 0.38, 0.92], [0.72, 0.92, 1.0]),
+        Some(Grade::Again) => ([0.72, 0.14, 0.16], [1.0, 0.55, 0.48]),
+        Some(Grade::Hard) => ([0.86, 0.42, 0.08], [1.0, 0.78, 0.40]),
+        Some(Grade::Good) => ([0.10, 0.52, 0.30], [0.58, 0.94, 0.70]),
+        Some(Grade::Easy) => ([0.72, 0.58, 0.08], [1.0, 0.92, 0.55]),
+    }
 }
 
 impl shader::Program<super::Message> for Smoke {
@@ -43,7 +60,10 @@ impl shader::Program<super::Message> for Smoke {
         _cursor: iced::mouse::Cursor,
         _bounds: Rectangle,
     ) -> Self::Primitive {
-        Primitive { time: self.time }
+        Primitive {
+            time: self.time,
+            last_grade: self.last_grade,
+        }
     }
 }
 
@@ -58,10 +78,15 @@ impl shader::Primitive for Primitive {
         bounds: &Rectangle,
         _viewport: &Viewport,
     ) {
+        let (deep, bright) = colors(self.last_grade);
         let uniforms = Uniforms {
             time: self.time,
             pad: PAD,
             resolution: [bounds.width, bounds.height],
+            deep,
+            _deep_align: 0.0,
+            bright,
+            _bright_align: 0.0,
         };
         queue.write_buffer(&pipeline.uniform, 0, bytemuck::bytes_of(&uniforms));
     }
@@ -201,6 +226,8 @@ struct Uniforms {
     time: f32,
     pad: f32,
     resolution: vec2<f32>,
+    deep: vec3<f32>,
+    bright: vec3<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -291,9 +318,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var alpha = falloff * outside * inside_pad * frame * (body * 0.62 + thread * 0.38);
     alpha = clamp(alpha, 0.0, 0.62);
 
-    let deep = vec3<f32>(0.16, 0.38, 0.92);
-    let bright = vec3<f32>(0.72, 0.92, 1.0);
-    let col = mix(deep, bright, clamp(fine, 0.0, 1.0));
+    let col = mix(u.deep, u.bright, clamp(fine, 0.0, 1.0));
     return vec4<f32>(col, alpha);
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use retention_popup::Grade;
+
+    use super::colors;
+
+    #[test]
+    fn smoke_colors_follow_the_last_grade() {
+        assert_eq!(colors(None), ([0.16, 0.38, 0.92], [0.72, 0.92, 1.0]));
+        assert_eq!(
+            colors(Some(Grade::Again)),
+            ([0.72, 0.14, 0.16], [1.0, 0.55, 0.48])
+        );
+        assert_eq!(
+            colors(Some(Grade::Hard)),
+            ([0.86, 0.42, 0.08], [1.0, 0.78, 0.40])
+        );
+        assert_eq!(
+            colors(Some(Grade::Good)),
+            ([0.10, 0.52, 0.30], [0.58, 0.94, 0.70])
+        );
+        assert_eq!(
+            colors(Some(Grade::Easy)),
+            ([0.72, 0.58, 0.08], [1.0, 0.92, 0.55])
+        );
+    }
+}
