@@ -27,26 +27,74 @@ for path in "${owned[@]}"; do
   fi
 done
 
+if [[ "$updating" -eq 1 ]]; then
+  verb=Updating
+else
+  verb=Installing
+fi
+
+total=7
+stopping=0
 if systemctl --user is-active --quiet retention-popup.service; then
+  stopping=1
+  total=$((total + 1))
+fi
+disabling=0
+if [[ -f /usr/lib/systemd/user/retention-popup.service ]]; then
+  disabling=1
+  total=$((total + 1))
+fi
+if [[ "$updating" -eq 1 ]]; then
+  total=$((total + 1))
+fi
+caching=0
+if command -v gtk-update-icon-cache >/dev/null; then
+  caching=1
+  total=$((total + 1))
+fi
+
+step=0
+advance() {
+  step=$((step + 1))
+  width=24
+  filled=$((step * width / total))
+  rest=$((width - filled))
+  hashes=$(printf '%*s' "$filled" '' | tr ' ' '#')
+  dashes=$(printf '%*s' "$rest" '' | tr ' ' '-')
+  printf '[%s%s] %s. %s\n' "$hashes" "$dashes" "$verb" "$1"
+}
+
+if [[ "$stopping" -eq 1 ]]; then
+  advance "Stop the running app"
   systemctl --user stop retention-popup.service
 fi
-if [[ -f /usr/lib/systemd/user/retention-popup.service ]]; then
+if [[ "$disabling" -eq 1 ]]; then
+  advance "Turn off the old start entry"
   sudo systemctl --global disable retention-popup.service
 fi
 if [[ "$updating" -eq 1 ]]; then
+  advance "Remove the old copy"
   sudo rm -f "${owned[@]}"
 fi
 
+advance "Copy the program"
 sudo install -Dm755 "$here/retention-popup" /usr/bin/retention-popup
+advance "Copy the desktop entry"
 sudo install -Dm644 "$here/retention-controls.desktop" /usr/share/applications/retention-controls.desktop
+advance "Copy the icon"
 sudo install -Dm644 "$here/retention-popup.svg" /usr/share/icons/hicolor/scalable/apps/retention-popup.svg
+advance "Copy the service"
 sudo install -Dm644 "$here/retention-popup.service" /usr/lib/systemd/user/retention-popup.service
+advance "Start it at login"
 sudo systemctl --global enable retention-popup.service
-if command -v gtk-update-icon-cache >/dev/null; then
+if [[ "$caching" -eq 1 ]]; then
+  advance "Refresh the icon"
   sudo gtk-update-icon-cache -f /usr/share/icons/hicolor >/dev/null
 fi
 
+advance "Reload services"
 systemctl --user daemon-reload
+advance "Start Retention"
 systemctl --user start retention-popup.service
 if [[ "$updating" -eq 1 ]]; then
   echo "Updated Retention and started it. Your notes were left in place."
