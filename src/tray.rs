@@ -363,10 +363,10 @@ mod tests {
             &mut tray,
             &mut rx,
             &[
-                "Spanish · hablar · 1 min 5 sec",
-                "English Phrases · give up · 9 min 31 sec",
-                "French · parler · 1 min",
-                "German · sprechen · due now",
+                "1 min 5 sec · Spanish",
+                "9 min 31 sec · English…",
+                "1 min · French",
+                "due now · German",
             ],
         );
 
@@ -375,13 +375,13 @@ mod tests {
         };
         assert_eq!(tray.tool_tip().title, "Retention");
         assert_eq!(tray.tool_tip().description, "Open, pause, or quit");
-        assert_running_menu(&mut tray, &mut rx, &["Spanish · hablar · 1 hr 1 min"]);
+        assert_running_menu(&mut tray, &mut rx, &["1 hr 1 min · Spanish"]);
 
         tray.face = Face::Running {
             coming: vec![coming("Spanish", "hablar", 3631)],
         };
         assert_eq!(tray.tool_tip().title, "Retention");
-        assert_running_menu(&mut tray, &mut rx, &["Spanish · hablar · 1 hr"]);
+        assert_running_menu(&mut tray, &mut rx, &["1 hr · Spanish"]);
     }
 
     #[test]
