@@ -180,6 +180,7 @@ enum Message {
     GapDown,
     ImportDeck,
     Study,
+    ToggleCards,
     FilesPicked(Result<Vec<PathBuf>, String>),
     FormSeparator(usize, char),
     FormKind(usize, Option<retention_popup::NoteKind>),
@@ -332,6 +333,10 @@ impl App {
                 Task::perform(choose_files(), Message::FilesPicked)
             }
             Message::Study => self.study_now(),
+            Message::ToggleCards => {
+                self.editor.toggle_cards();
+                Task::none()
+            }
             Message::FilesPicked(Ok(paths)) => {
                 self.editor.offer_files(paths);
                 Task::none()
@@ -850,24 +855,33 @@ impl App {
             _ => String::new(),
         };
         let mut body = column![
-            self.note_list(Some(name.as_str())),
-            wide("Study now", Message::Study),
-            wide("Import into this deck", Message::ImportDeck),
             text_input("Name", self.editor.name())
                 .on_input(Message::NameChanged)
                 .padding(10)
                 .size(16)
                 .width(Length::Fill),
             self.schedule_editor(),
+            wide("Study now", Message::Study),
+            wide("Import into this deck", Message::ImportDeck),
         ]
         .spacing(12)
         .width(Length::Fill);
         if let Some(draft) = self.editor.draft() {
             body = body.push(self.import_draft(draft));
         }
-        body.push(wide("Save", Message::SavePage))
+        let cards = if self.editor.cards_open() {
+            "Hide cards"
+        } else {
+            "Show cards"
+        };
+        body = body
+            .push(wide("Save", Message::SavePage))
             .push(self.delete_row())
-            .into()
+            .push(wide(cards, Message::ToggleCards));
+        if self.editor.cards_open() {
+            body = body.push(self.note_list(Some(name.as_str())));
+        }
+        body.into()
     }
 
     fn note_list(&self, deck: Option<&str>) -> Element<'_, Message> {
