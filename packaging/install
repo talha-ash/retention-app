@@ -27,6 +27,70 @@ for path in "${owned[@]}"; do
   fi
 done
 
+pid_file="${XDG_RUNTIME_DIR:-/tmp}/retention-popup.pid"
+
+app_pids() {
+  local pid exe
+  if [[ -f "$pid_file" ]]; then
+    pid=$(tr -dc '0-9' < "$pid_file" || true)
+    if [[ -n "$pid" && -d "/proc/$pid" ]]; then
+      printf '%s\n' "$pid"
+    fi
+  fi
+  shopt -s nullglob
+  for dir in /proc/[0-9]*; do
+    pid=${dir#/proc/}
+    exe=$(readlink "$dir/exe" 2>/dev/null || true)
+    exe=${exe%" (deleted)"}
+    if [[ "$exe" == */retention-popup ]]; then
+      printf '%s\n' "$pid"
+    fi
+  done
+}
+
+live_pids() {
+  app_pids | awk 'NF && !seen[$0]++'
+}
+
+app_is_running() {
+  if systemctl --user is-active --quiet retention-popup.service; then
+    return 0
+  fi
+  [[ -n "$(live_pids)" ]]
+}
+
+close_app() {
+  local pid still n
+  if systemctl --user is-active --quiet retention-popup.service; then
+    systemctl --user stop retention-popup.service || true
+  fi
+  still=$(live_pids)
+  if [[ -z "$still" ]]; then
+    return 0
+  fi
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    kill -TERM "$pid" 2>/dev/null || true
+  done <<< "$still"
+  for n in 1 2 3 4 5 6 7 8 9 10; do
+    still=$(live_pids)
+    if [[ -z "$still" ]]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    kill -KILL "$pid" 2>/dev/null || true
+  done <<< "$still"
+  for n in 1 2 3 4 5; do
+    if [[ -z "$(live_pids)" ]]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+}
+
 if [[ "$updating" -eq 1 ]]; then
   verb=Updating
 else
@@ -34,9 +98,9 @@ else
 fi
 
 total=7
-stopping=0
-if systemctl --user is-active --quiet retention-popup.service; then
-  stopping=1
+closing=0
+if app_is_running; then
+  closing=1
   total=$((total + 1))
 fi
 disabling=0
@@ -64,9 +128,9 @@ advance() {
   printf '[%s%s] %s. %s\n' "$hashes" "$dashes" "$verb" "$1"
 }
 
-if [[ "$stopping" -eq 1 ]]; then
-  advance "Stop the running app"
-  systemctl --user stop retention-popup.service
+if [[ "$closing" -eq 1 ]]; then
+  advance "Close the running app"
+  close_app
 fi
 if [[ "$disabling" -eq 1 ]]; then
   advance "Turn off the old start entry"
