@@ -238,13 +238,14 @@ fn disabled(label: String) -> MenuItem<RetentionTray> {
 }
 
 fn coming_text(item: &Coming) -> String {
-    let prompt = item
-        .prompt
-        .split(['\n', '\r'])
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    format!("{} · {prompt} · {}", item.deck, wait_label(item.in_secs))
+    let deck = if item.deck.chars().count() <= 8 {
+        item.deck.clone()
+    } else {
+        let mut short: String = item.deck.chars().take(7).collect();
+        short.push('…');
+        short
+    };
+    format!("{} · {deck}", wait_label(item.in_secs))
 }
 
 fn wait_label(in_secs: i64) -> String {
