@@ -21,6 +21,7 @@ CREATE TABLE memory (
   difficulty REAL NOT NULL,
   stability_fast REAL NOT NULL,
   due_unix INTEGER NOT NULL,
+  opened_unix INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (guid, ord)
 );
 ";
@@ -94,6 +95,7 @@ pub struct MemoryRow {
     pub difficulty: f32,
     pub stability_fast: f32,
     pub due_unix: i64,
+    pub opened_unix: i64,
 }
 
 pub fn open_root(data_dir: &Path, root_id: &str) -> Result<Root, DiskError> {
@@ -533,12 +535,13 @@ fn read_memory(dir: &Path) -> Result<Vec<MemoryRow>, DiskError> {
         rusqlite::MAIN_DB,
         Cursor::new(bytes.as_slice()),
         bytes.len(),
-        true,
+        false,
     )
     .map_err(DiskError::Sqlite)?;
+    ensure_opened_column(&conn)?;
     let mut stmt = conn
         .prepare(
-            "SELECT guid, ord, stability, difficulty, stability_fast, due_unix
+            "SELECT guid, ord, stability, difficulty, stability_fast, due_unix, opened_unix
              FROM memory ORDER BY guid, ord",
         )
         .map_err(DiskError::Sqlite)?;
@@ -551,11 +554,32 @@ fn read_memory(dir: &Path) -> Result<Vec<MemoryRow>, DiskError> {
                 difficulty: row.get(3)?,
                 stability_fast: row.get(4)?,
                 due_unix: row.get(5)?,
+                opened_unix: row.get(6)?,
             })
         })
         .map_err(DiskError::Sqlite)?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(DiskError::Sqlite)
+}
+
+fn ensure_opened_column(conn: &Connection) -> Result<(), DiskError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(memory)")
+        .map_err(DiskError::Sqlite)?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(DiskError::Sqlite)?;
+    for name in names {
+        if name.map_err(DiskError::Sqlite)? == "opened_unix" {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        "ALTER TABLE memory ADD COLUMN opened_unix INTEGER NOT NULL DEFAULT 0",
+        [],
+    )
+    .map_err(DiskError::Sqlite)?;
+    Ok(())
 }
 
 fn memory_sqlite(rows: &[MemoryRow]) -> Result<Vec<u8>, DiskError> {
@@ -564,15 +588,16 @@ fn memory_sqlite(rows: &[MemoryRow]) -> Result<Vec<u8>, DiskError> {
         .map_err(DiskError::Sqlite)?;
     for row in rows {
         conn.execute(
-            "INSERT INTO memory (guid, ord, stability, difficulty, stability_fast, due_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO memory (guid, ord, stability, difficulty, stability_fast, due_unix, opened_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 row.guid,
                 row.ord,
                 row.stability,
                 row.difficulty,
                 row.stability_fast,
-                row.due_unix
+                row.due_unix,
+                row.opened_unix
             ],
         )
         .map_err(DiskError::Sqlite)?;
@@ -843,6 +868,7 @@ a\tback\taaaaaaaaaaaaaaaa
                 difficulty: 1.0,
                 stability_fast: 1.0,
                 due_unix: 99,
+                opened_unix: 0,
             },
         )
         .unwrap();
@@ -855,6 +881,7 @@ a\tback\taaaaaaaaaaaaaaaa
         assert_eq!(rows[0].difficulty, 1.0);
         assert_eq!(rows[0].stability_fast, 1.0);
         assert_eq!(rows[0].due_unix, 99);
+        assert_eq!(rows[0].opened_unix, 0);
 
         fs::write(root.dir.join("collection.anki21.tmp"), b"garbage").unwrap();
         super::import_text(&root, text).unwrap();
@@ -892,6 +919,39 @@ hablar\tto speak\tabc123XYZ0
         }
         assert!(!root.dir.join("collection.anki21").exists());
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_old_memory_file_reads_opened_unix_as_zero() {
+        let dir = temp_dir();
+        let root = super::open_root(&dir, "basic").unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memory (
+              guid TEXT NOT NULL,
+              ord INTEGER NOT NULL,
+              stability REAL NOT NULL,
+              difficulty REAL NOT NULL,
+              stability_fast REAL NOT NULL,
+              due_unix INTEGER NOT NULL,
+              PRIMARY KEY (guid, ord)
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memory (guid, ord, stability, difficulty, stability_fast, due_unix)
+             VALUES ('abc123XYZ0', 0, 1.0, 2.0, 1.0, 99)",
+            [],
+        )
+        .unwrap();
+        let data = conn.serialize(rusqlite::MAIN_DB).unwrap();
+        fs::write(root.dir.join("memory.sqlite"), data.to_vec()).unwrap();
+        let rows = super::memory_rows(&root).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].guid, "abc123XYZ0");
+        assert_eq!(rows[0].due_unix, 99);
+        assert_eq!(rows[0].opened_unix, 0);
         let _ = fs::remove_dir_all(dir);
     }
 
