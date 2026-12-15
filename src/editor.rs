@@ -83,6 +83,7 @@ pub struct Editor {
     pending: Option<Pending>,
     draft: Option<ImportDraft>,
     import_target: Option<String>,
+    cards_open: bool,
 }
 
 impl Editor {
@@ -101,7 +102,16 @@ impl Editor {
             pending: None,
             draft: None,
             import_target: None,
+            cards_open: false,
         }
+    }
+
+    pub fn cards_open(&self) -> bool {
+        self.cards_open
+    }
+
+    pub fn toggle_cards(&mut self) {
+        self.cards_open = !self.cards_open;
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -184,6 +194,9 @@ impl Editor {
         let Some(row) = row else {
             return;
         };
+        if !matches!(&self.place, Place::Inside(Focus::Deck(current)) if current == name) {
+            self.cards_open = false;
+        }
         self.hours = Hours {
             start: row.schedule.start,
             end: row.schedule.end,
@@ -755,6 +768,25 @@ mod tests {
             editor.place(),
             Place::Inside(Focus::Deck(_))
         ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn switching_decks_hides_the_card_list() {
+        let dir = scratch();
+        let mut editor = Editor::load(&dir);
+        assert_eq!(editor.new_root(), Follow::Reload);
+        assert_eq!(editor.new_deck(), Follow::Reload);
+        assert_eq!(editor.new_deck(), Follow::Reload);
+        assert!(!editor.cards_open());
+        editor.edit_deck("Deck");
+        assert!(!editor.cards_open());
+        editor.toggle_cards();
+        assert!(editor.cards_open());
+        editor.edit_deck("Deck");
+        assert!(editor.cards_open());
+        editor.edit_deck("Deck 2");
+        assert!(!editor.cards_open());
         let _ = std::fs::remove_dir_all(dir);
     }
 

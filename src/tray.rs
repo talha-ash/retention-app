@@ -239,23 +239,31 @@ fn countdown(face: &Face) -> Option<String> {
 }
 
 fn coming_text(item: &Coming) -> String {
-    let when = if item.in_secs <= 0 {
-        "due".to_string()
+    let prompt = item
+        .prompt
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let wait = if item.in_secs <= 0 {
+        "next card due now".to_string()
     } else {
-        format!("in {}", clock(item.in_secs))
+        let hours = item.in_secs / 3600;
+        let minutes = (item.in_secs % 3600) / 60;
+        let seconds = item.in_secs % 60;
+        if hours > 0 {
+            if minutes == 0 {
+                format!("next card in {hours} hr")
+            } else {
+                format!("next card in {hours} hr {minutes} min")
+            }
+        } else if seconds == 0 {
+            format!("next card in {minutes} min")
+        } else {
+            format!("next card in {minutes} min {seconds} sec")
+        }
     };
-    format!("{} · {} {when}", item.deck, item.prompt)
-}
-
-fn clock(secs: i64) -> String {
-    let hours = secs / 3600;
-    let minutes = (secs % 3600) / 60;
-    let seconds = secs % 60;
-    if hours == 0 {
-        format!("{minutes}:{seconds:02}")
-    } else {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    }
+    format!("{} · {prompt} · {wait}", item.deck)
 }
 
 fn disk() -> ksni::Icon {
@@ -348,14 +356,17 @@ mod tests {
                 coming: vec![coming("Spanish", "hablar", 65)],
             },
         };
-        assert_eq!(tray.tool_tip().title, "Spanish · hablar in 1:05");
+        assert_eq!(
+            tray.tool_tip().title,
+            "Spanish · hablar · next card in 1 min 5 sec"
+        );
         assert_eq!(tray.tool_tip().description, "Open, pause, or quit");
         let mut menu = tray.menu();
         let MenuItem::Standard(first) = menu.remove(0) else {
             panic!("standard item");
         };
         assert!(!first.enabled);
-        assert_eq!(first.label, "Spanish · hablar in 1:05");
+        assert_eq!(first.label, "Spanish · hablar · next card in 1 min 5 sec");
         (first.activate)(&mut tray);
         assert!(rx.try_recv().is_err());
         let labels: Vec<_> = menu
@@ -378,13 +389,16 @@ mod tests {
         tray.face = Face::Running {
             coming: vec![coming("Spanish", "hablar", 3661)],
         };
-        assert_eq!(tray.tool_tip().title, "Spanish · hablar in 1:01:01");
+        assert_eq!(
+            tray.tool_tip().title,
+            "Spanish · hablar · next card in 1 hr 1 min"
+        );
         assert_eq!(tray.tool_tip().description, "Open, pause, or quit");
         let menu = tray.menu();
         let MenuItem::Standard(hour) = &menu[0] else {
             panic!("standard item");
         };
-        assert_eq!(hour.label, "Spanish · hablar in 1:01:01");
+        assert_eq!(hour.label, "Spanish · hablar · next card in 1 hr 1 min");
         assert!(!hour.enabled);
 
         tray.face = Face::Running {
@@ -393,7 +407,10 @@ mod tests {
                 coming("French", "parler", 65),
             ],
         };
-        assert_eq!(tray.tool_tip().title, "Spanish · hablar due");
+        assert_eq!(
+            tray.tool_tip().title,
+            "Spanish · hablar · next card due now"
+        );
         let menu = tray.menu();
         let MenuItem::Standard(due) = &menu[0] else {
             panic!("standard item");
@@ -402,8 +419,25 @@ mod tests {
             panic!("standard item");
         };
         assert!(!due.enabled && !later.enabled);
-        assert_eq!(due.label, "Spanish · hablar due");
-        assert_eq!(later.label, "French · parler in 1:05");
+        assert_eq!(due.label, "Spanish · hablar · next card due now");
+        assert_eq!(later.label, "French · parler · next card in 1 min 5 sec");
+
+        tray.face = Face::Running {
+            coming: vec![coming("English Phrases", "give up\n\nPhrasal verb", 571)],
+        };
+        assert_eq!(
+            tray.tool_tip().title,
+            "English Phrases · give up · next card in 9 min 31 sec"
+        );
+        let menu = tray.menu();
+        let MenuItem::Standard(row) = &menu[0] else {
+            panic!("standard item");
+        };
+        assert!(!row.enabled);
+        assert_eq!(
+            row.label,
+            "English Phrases · give up · next card in 9 min 31 sec"
+        );
     }
 
     #[test]
