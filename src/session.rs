@@ -158,6 +158,7 @@ pub struct Card {
     guid: Guid,
     ord: CardOrd,
     due_unix: Unix,
+    opened_unix: Unix,
     last_grade: Option<Grade>,
 }
 
@@ -167,8 +168,14 @@ impl Card {
             guid,
             ord,
             due_unix,
+            opened_unix: Unix::new(0),
             last_grade: None,
         }
+    }
+
+    pub fn with_opened(mut self, opened: Unix) -> Self {
+        self.opened_unix = opened;
+        self
     }
 }
 
@@ -208,6 +215,26 @@ fn distinct_cards(cards: &[Card]) -> bool {
             .iter()
             .all(|other| other.guid != card.guid || other.ord != card.ord)
     })
+}
+
+fn loop_card(deck: &Deck) -> Option<&Card> {
+    let mut best: Option<&Card> = None;
+    for card in &deck.cards {
+        if card.due_unix.get() == i64::MAX {
+            continue;
+        }
+        let take = match best {
+            None => true,
+            Some(other) => {
+                (&card.opened_unix, &card.guid, card.ord)
+                    < (&other.opened_unix, &other.guid, other.ord)
+            }
+        };
+        if take {
+            best = Some(card);
+        }
+    }
+    best
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,7 +297,42 @@ impl Session {
         })
     }
 
-    /// Puts `(guid, ord)` on the deck so the first grade can land. The due time is the scheduled one.
+    pub fn pick_loop(
+        &self,
+        now: Unix,
+        minute: Minute,
+        has_unseen: impl Fn(&str) -> bool,
+    ) -> Option<Picked> {
+        let mut best: Option<(&Deck, &Card)> = None;
+        for deck in &self.decks {
+            if has_unseen(deck.name.as_str()) {
+                continue;
+            }
+            if !deck.window.contains(minute) || now < deck.next_allowed {
+                continue;
+            }
+            let Some(card) = loop_card(deck) else {
+                continue;
+            };
+            let take = match best {
+                None => true,
+                Some((_, other)) => {
+                    (&card.opened_unix, &card.guid, card.ord)
+                        < (&other.opened_unix, &other.guid, other.ord)
+                }
+            };
+            if take {
+                best = Some((deck, card));
+            }
+        }
+        best.map(|(deck, card)| Picked {
+            deck: deck.name.clone(),
+            guid: card.guid.clone(),
+            ord: card.ord,
+            due_unix: card.due_unix,
+        })
+    }
+
     #[must_use]
     pub fn ensure_card(
         &mut self,
@@ -315,6 +377,7 @@ impl Session {
         };
         let card = &mut self.decks[index].cards[card_at];
         card.due_unix = review.due_unix;
+        card.opened_unix = review.now;
         card.last_grade = Some(review.grade);
         if move_gap {
             self.decks[index].next_allowed = next_allowed;
@@ -399,29 +462,12 @@ impl Session {
             .collect()
     }
 
-    pub fn next_show(&self, deck: &str, now: i64, offset: i64) -> Option<NextShow> {
+    pub fn loop_show(&self, deck: &str, now: i64, offset: i64) -> Option<NextShow> {
         let deck = self.decks.iter().find(|item| item.name.as_str() == deck)?;
-        let mut best: Option<(&Card, i64)> = None;
-        for card in &deck.cards {
-            if card.due_unix.get() == i64::MAX {
-                continue;
-            }
-            let ready = now
-                .max(card.due_unix.get())
-                .max(deck.next_allowed.get());
-            let at = deck.window.earliest_in_window(ready, offset);
-            let take = match best {
-                None => true,
-                Some((other, other_at)) => {
-                    (at, card.due_unix, &card.guid, card.ord)
-                        < (other_at, other.due_unix, &other.guid, other.ord)
-                }
-            };
-            if take {
-                best = Some((card, at));
-            }
-        }
-        best.map(|(card, at)| NextShow {
+        let card = loop_card(deck)?;
+        let ready = now.max(deck.next_allowed.get());
+        let at = deck.window.earliest_in_window(ready, offset);
+        Some(NextShow {
             guid: card.guid.as_str().to_string(),
             ord: card.ord.get(),
             at: Unix::new(at),

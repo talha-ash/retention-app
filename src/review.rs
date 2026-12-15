@@ -99,7 +99,6 @@ pub struct Review {
     hold_study: Option<Loaded>,
     gaps_armed: bool,
     shown_written: bool,
-    next_is_new: bool,
     pending_back: Option<String>,
     today_counts: Vec<(String, u32)>,
     today_day: Option<String>,
@@ -119,7 +118,6 @@ impl Review {
             hold_study: None,
             gaps_armed: false,
             shown_written: false,
-            next_is_new: true,
             pending_back: None,
             today_counts: Vec::new(),
             today_day: None,
@@ -183,7 +181,6 @@ impl Review {
                 self.today_day = day;
                 self.today_counts = counts;
                 self.today_bad = bad;
-                self.next_is_new = true;
                 self.pending_back = None;
                 true
             }
@@ -206,13 +203,6 @@ impl Review {
             let Some(loaded) = self.session.as_ref() else {
                 return Tick::Wait;
             };
-            let review = loaded.session.pick(session::Unix::new(now), minute).and_then(|picked| {
-                loaded.faces.iter().find(|face| {
-                    face.deck == picked.deck.as_str()
-                        && face.guid == picked.guid.as_str()
-                        && face.ord == picked.ord.get()
-                }).cloned()
-            });
             let clocks = loaded.session.clocks();
             let fresh = pick_fresh(
                 &loaded.fresh,
@@ -224,25 +214,33 @@ impl Review {
                 now,
                 offset,
             );
-            let places = fresh
-                .as_ref()
-                .and_then(|face| clocks.iter().find(|clock| clock.name == face.deck))
-                .map(|clock| {
-                    deck_places(clock, count_of(&self.today_counts, self.today_day.as_deref(), &clock.name, now, offset), now, offset)
-                })
-                .unwrap_or(0);
-            let back = fresh.as_ref().is_some_and(|face| {
-                face.ord == 1 && self.pending_back.as_deref() == Some(face.guid.as_str())
-            });
-            let show_new = back
-                || match (fresh.is_some(), review.is_some(), places) {
-                    (false, _, _) => false,
-                    (true, false, _) => true,
-                    (true, true, 0) => false,
-                    (true, true, 1) => true,
-                    (true, true, _) => self.next_is_new,
-                };
-            if show_new { fresh.map(|face| (face, true)) } else { review.map(|face| (face, false)) }
+            if let Some(face) = fresh {
+                Some((face, true))
+            } else {
+                let mut unseen = Vec::new();
+                for item in &loaded.fresh {
+                    if !unseen.iter().any(|name: &String| name == &item.face.deck) {
+                        unseen.push(item.face.deck.clone());
+                    }
+                }
+                loaded
+                    .session
+                    .pick_loop(session::Unix::new(now), minute, |name| {
+                        unseen.iter().any(|deck| deck == name)
+                    })
+                    .and_then(|picked| {
+                        loaded
+                            .faces
+                            .iter()
+                            .find(|face| {
+                                face.deck == picked.deck.as_str()
+                                    && face.guid == picked.guid.as_str()
+                                    && face.ord == picked.ord.get()
+                            })
+                            .cloned()
+                            .map(|face| (face, false))
+                    })
+            }
         };
         let Some((face, fresh)) = decision else {
             return Tick::Wait;
@@ -257,7 +255,6 @@ impl Review {
                 self.pending_back = None;
             }
             self.note_new(&face.deck, now, offset);
-            self.next_is_new = false;
             if let Some(loaded) = self.session.as_ref() {
                 let _ = write_new_today(
                     &loaded.dir,
@@ -265,8 +262,6 @@ impl Review {
                     &self.today_counts,
                 );
             }
-        } else {
-            self.next_is_new = true;
         }
         let mut open = OpenCard::from_face(face);
         open.fresh = fresh;
@@ -302,7 +297,6 @@ impl Review {
         }
         if self.today_day.is_some() {
             self.today_counts.clear();
-            self.next_is_new = true;
             self.pending_back = None;
             self.today_day = Some(day.clone());
             if let Some(loaded) = self.session.as_ref() {
@@ -585,12 +579,9 @@ impl Review {
                 self.pending_back = None;
             }
             self.note_new(&face.deck, now, offset);
-            self.next_is_new = false;
             let day = self.today_day.clone().unwrap_or_default();
             let counts = self.today_counts.clone();
             let _ = write_new_today(&dir, &day, &counts);
-        } else {
-            self.next_is_new = true;
         }
         let mut open = OpenCard::from_face(face);
         open.fresh = fresh;
@@ -1098,6 +1089,7 @@ impl Loaded {
             difficulty: scheduled.memory.difficulty,
             stability_fast: scheduled.memory.stability_fast,
             due_unix: scheduled.due_unix,
+            opened_unix: now,
         };
         if retention_popup::write_memory_row(&self.root, &row).is_err() {
             return Save::Held;
@@ -1371,7 +1363,8 @@ fn faces_of(
         } => {
             let ord = session::CardOrd::new(0)?;
             let due = due_of(rows, defers, deck, guid_str, 0).unwrap_or(i64::MAX);
-            let card = session::Card::new(guid, ord, session::Unix::new(due));
+            let card = session::Card::new(guid, ord, session::Unix::new(due))
+                .with_opened(session::Unix::new(opened_of(rows, guid_str, 0)));
             out.push((
                 card,
                 Face {
@@ -1406,7 +1399,8 @@ fn side(
 ) -> Option<(session::Card, Face, bool)> {
     let card_ord = session::CardOrd::new(ord)?;
     let due = due_of(rows, defers, deck, guid_str, ord).unwrap_or(i64::MAX);
-    let card = session::Card::new(guid.clone(), card_ord, session::Unix::new(due));
+    let card = session::Card::new(guid.clone(), card_ord, session::Unix::new(due))
+        .with_opened(session::Unix::new(opened_of(rows, guid_str, ord)));
     Some((
         card,
         Face {
@@ -1440,6 +1434,13 @@ fn due_of(
         .iter()
         .find(|item| item.deck == deck && item.guid == guid && item.ord == ord)
         .map(|item| item.due_unix)
+}
+
+fn opened_of(rows: &[retention_popup::MemoryRow], guid: &str, ord: i64) -> i64 {
+    rows.iter()
+        .find(|row| row.guid == guid && row.ord == ord)
+        .map(|row| row.opened_unix)
+        .unwrap_or(0)
 }
 
 fn cloze_sides(text: &str) -> (String, String) {
@@ -1519,7 +1520,11 @@ fn remaining(start_minute: i32, end_minute: i32, gap_secs: i64, now: i64, offset
         }
         k += 1;
     }
-    count
+    if count == 0 && now_sec >= start && now_sec < end {
+        1
+    } else {
+        count
+    }
 }
 
 impl Review {
@@ -1529,18 +1534,15 @@ impl Review {
         };
         let mut items = Vec::new();
         for clock in loaded.session.clocks() {
-            let review = loaded
-                .session
-                .next_show(&clock.name, now, offset)
-                .map(|show| (show.guid, show.ord, show.at.get()));
-            let fresh = self.fresh_show(loaded, &clock, now, offset);
-            let best = match (review, fresh) {
-                (Some(card), Some(other)) if other.2 < card.2 => Some(other),
-                (Some(card), _) => Some(card),
-                (None, Some(other)) => Some(other),
-                (None, None) => None,
+            let has_unseen = loaded.fresh.iter().any(|item| item.face.deck == clock.name);
+            let next = if has_unseen {
+                self.fresh_show(loaded, &clock, now, offset)
+            } else {
+                loaded.session.loop_show(&clock.name, now, offset).map(|show| {
+                    (show.guid, show.ord, show.at.get())
+                })
             };
-            let Some((guid, ord, at)) = best else {
+            let Some((guid, ord, at)) = next else {
                 continue;
             };
             let prompt = loaded
@@ -1578,7 +1580,7 @@ impl Review {
         let window = session::Window::new(clock.start, clock.end)?;
         let not_before = now.max(clock.next_allowed);
         let first = window.earliest_in_window(not_before, offset);
-        if self.fresh_room(loaded, clock, cap, item, first, offset) == Some(true) {
+        if self.fresh_room(loaded, clock, item, first, offset) == Some(true) {
             return Some((item.face.guid.clone(), item.face.ord, first));
         }
         let next_day = next_midnight(first, offset);
@@ -1586,7 +1588,7 @@ impl Review {
             return None;
         }
         let second = window.earliest_in_window(next_day.max(clock.next_allowed), offset);
-        self.fresh_room(loaded, clock, cap, item, second, offset)
+        self.fresh_room(loaded, clock, item, second, offset)
             .unwrap_or(false)
             .then_some((item.face.guid.clone(), item.face.ord, second))
     }
@@ -1595,7 +1597,6 @@ impl Review {
         &self,
         loaded: &Loaded,
         clock: &session::DeckClock,
-        cap: u32,
         item: &Fresh,
         at: i64,
         offset: i64,
@@ -1609,14 +1610,8 @@ impl Review {
             at,
             offset,
         );
-        let left = remaining(clock.start, clock.end, clock.gap_secs, at, offset);
-        let places = left.min(cap.saturating_sub(count));
-        let ready = if needed >= 2 {
-            places >= 2 && left >= 2
-        } else {
-            places >= 1
-        };
-        Some(ready)
+        let places = deck_places(clock, count, at, offset);
+        Some(places >= needed)
     }
 }
 
@@ -1719,12 +1714,7 @@ fn pick_fresh(
         }
         let count = count_of(counts, today_day, &clock.name, now, offset);
         let places = deck_places(clock, count, now, offset);
-        let left = remaining(clock.start, clock.end, clock.gap_secs, now, offset);
-        if needed >= 2 {
-            places >= 2 && left >= 2
-        } else {
-            places >= 1
-        }
+        places >= needed
     };
     if let Some(guid) = pending {
         if let Some(item) = fresh.iter().find(|item| {
@@ -2015,6 +2005,7 @@ ahora\tnow\talphaGuid0001
                 difficulty: 1.0,
                 stability_fast: 1.0,
                 due_unix: NOW,
+                opened_unix: 0,
             },
         )
         .unwrap();
@@ -2027,6 +2018,7 @@ ahora\tnow\talphaGuid0001
                 difficulty: 1.0,
                 stability_fast: 1.0,
                 due_unix: NOW + 65,
+                opened_unix: 0,
             },
         )
         .unwrap();
@@ -2044,7 +2036,7 @@ ahora\tnow\talphaGuid0001
                     crate::tray::Coming {
                         deck: "Beta".into(),
                         prompt: "luego".into(),
-                        in_secs: 65,
+                        in_secs: 0,
                     },
                 ],
             }
@@ -2098,6 +2090,154 @@ ahora\tnow\talphaGuid0001
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn local_unix(hour: i64, minute: i64) -> i64 {
+        let midnight = NOW - NOW.rem_euclid(86_400);
+        midnight + hour * 3600 + minute * 60
+    }
+
+    #[test]
+    fn after_the_last_grid_slot_the_next_unseen_waits_the_gap() {
+        let notes = "\
+#separator:Tab
+#html:false
+#notetype:Basic
+#deck:English Phrases
+#columns:Front\tBack\tguid
+#guid column:3
+one\ta\toneGuid00000001
+two\tb\ttwoGuid00000001
+";
+        let decks = r#"[{"name":"English Phrases","schedule":{"on":true,"start":540,"end":1080,"gap":40}}]"#;
+        let dir = import("fixture", notes, ROOT_SECONDS, Some(decks));
+        let mut review = Review::new();
+        assert!(review.load(&dir, "fixture"));
+        let at = local_unix(17, 7);
+        assert_open_prompt(&mut review, at, "one");
+        assert_eq!(review.grade(Grade::Good, at), Save::Done);
+        assert_eq!(
+            review.tray_face(at, 0),
+            crate::tray::Face::Running {
+                coming: vec![crate::tray::Coming {
+                    deck: "English Phrases".into(),
+                    prompt: "two".into(),
+                    in_secs: 40 * 60,
+                }],
+            }
+        );
+        assert_open_prompt(&mut review, at + 40 * 60, "two");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_seen_card_opens_after_the_gap_even_when_its_due_is_days_away() {
+        let notes = "\
+#separator:Tab
+#html:false
+#notetype:Basic
+#deck:English Phrases
+#columns:Front\tBack\tguid
+#guid column:3
+alpha\ta\taGuid0000000001
+beta\tb\tbGuid0000000001
+";
+        let decks = r#"[{"name":"English Phrases","schedule":{"on":true,"start":540,"end":1080,"gap":40}}]"#;
+        let dir = import("fixture", notes, ROOT_SECONDS, Some(decks));
+        let root = retention_popup::open_root(&dir, "fixture").unwrap();
+        let at = local_unix(10, 0);
+        let due = at + 5 * 86_400;
+        for guid in ["aGuid0000000001", "bGuid0000000001"] {
+            retention_popup::write_memory_row(
+                &root,
+                &retention_popup::MemoryRow {
+                    guid: guid.into(),
+                    ord: 0,
+                    stability: 1.0,
+                    difficulty: 1.0,
+                    stability_fast: 1.0,
+                    due_unix: due,
+                    opened_unix: 0,
+                },
+            )
+            .unwrap();
+        }
+        let mut review = Review::new();
+        assert!(review.load(&dir, "fixture"));
+        assert_open_prompt(&mut review, at, "alpha");
+        assert_eq!(review.grade(Grade::Good, at), Save::Done);
+        let stored = retention_popup::memory_rows(&root).unwrap();
+        let alpha = stored
+            .iter()
+            .find(|row| row.guid == "aGuid0000000001")
+            .unwrap();
+        assert_eq!(alpha.opened_unix, at);
+        assert!(matches!(review.tick(at + 40 * 60 - 1, 0), Tick::Wait));
+        assert_eq!(
+            review.tray_face(at, 0),
+            crate::tray::Face::Running {
+                coming: vec![crate::tray::Coming {
+                    deck: "English Phrases".into(),
+                    prompt: "beta".into(),
+                    in_secs: 40 * 60,
+                }],
+            }
+        );
+        assert_open_prompt(&mut review, at + 40 * 60, "beta");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_full_cap_waits_on_unseen_cards_instead_of_a_due_one() {
+        let notes = "\
+#separator:Tab
+#html:false
+#notetype:Basic
+#deck:English Phrases
+#columns:Front\tBack\tguid
+#guid column:3
+fresh\tnew\tfreshGuid000001
+seen\told\tseenGuid0000001
+";
+        let decks = r#"[{"name":"English Phrases","schedule":{"on":true,"start":540,"end":1080,"gap":40}}]"#;
+        let dir = import("fixture", notes, ROOT_SECONDS, Some(decks));
+        let root = retention_popup::open_root(&dir, "fixture").unwrap();
+        let at = local_unix(10, 0);
+        retention_popup::write_memory_row(
+            &root,
+            &retention_popup::MemoryRow {
+                guid: "seenGuid0000001".into(),
+                ord: 0,
+                stability: 1.0,
+                difficulty: 1.0,
+                stability_fast: 1.0,
+                due_unix: at,
+                opened_unix: 0,
+            },
+        )
+        .unwrap();
+        let day = civil_day(at, 0);
+        std::fs::write(
+            dir.join("roots/fixture/new_today.json"),
+            format!(
+                r#"{{"day":"{day}","decks":[{{"name":"English Phrases","count":100}}]}}"#
+            ),
+        )
+        .unwrap();
+        let mut review = Review::new();
+        assert!(review.load(&dir, "fixture"));
+        assert!(matches!(review.tick(at, 0), Tick::Wait));
+        assert_eq!(
+            review.tray_face(at, 0),
+            crate::tray::Face::Running {
+                coming: vec![crate::tray::Coming {
+                    deck: "English Phrases".into(),
+                    prompt: "fresh".into(),
+                    in_secs: 23 * 3600,
+                }],
+            }
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn an_off_deck_stays_closed_while_an_on_deck_opens() {
         let decks = r#"[{"name":"On","schedule":{"on":true,"start":0,"end":1440,"gap":1}},{"name":"Off","schedule":{"on":false,"start":0,"end":1440,"gap":1}}]"#;
@@ -2140,6 +2280,7 @@ closed\tno\toffGuid0000001
                     difficulty: 1.0,
                     stability_fast: 1.0,
                     due_unix: due,
+                    opened_unix: 0,
                 },
             )
             .unwrap();
@@ -2200,6 +2341,7 @@ luego\tlater\tbetaGuid00001
                     difficulty: 1.0,
                     stability_fast: 1.0,
                     due_unix: NOW,
+                    opened_unix: 0,
                 },
             )
             .unwrap();
@@ -2493,6 +2635,7 @@ due\told\tdueGuid00000001
                 difficulty: 5.0,
                 stability_fast: 4.0,
                 due_unix: NOW,
+                opened_unix: 0,
             },
         )
         .unwrap();
@@ -2608,6 +2751,7 @@ only\tback\tonlyGuid0001
                 difficulty: 2.0,
                 stability_fast: 1.0,
                 due_unix: NOW - 10,
+                opened_unix: 0,
             },
         )
         .unwrap();
@@ -2635,7 +2779,7 @@ only\tback\tonlyGuid0001
         let rows = retention_popup::memory_rows(&root).unwrap();
         assert_eq!(rows[0].due_unix, NOW + 86_400);
         assert_eq!(rows[0].stability, 1.0);
-        assert!(matches!(review.on_tick(NOW, 0), TickGate::Close));
+        assert!(matches!(review.on_tick(NOW, 0), TickGate::Show));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2926,6 +3070,7 @@ two\tb\tguidTwo0001
             difficulty: 1.0,
             stability_fast: 1.0,
             due_unix: 0,
+            opened_unix: 0,
         };
         assert_eq!(due_of(&[row], &defers, "Words", "g", 0), Some(0));
     }
@@ -3007,6 +3152,7 @@ two\tb\tguidTwo0001
                 difficulty: 1.0,
                 stability_fast: 1.0,
                 due_unix: 1,
+                opened_unix: 0,
             },
         )
         .unwrap();

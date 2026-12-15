@@ -920,6 +920,7 @@ mod tests {
                 difficulty: 1.0,
                 stability_fast: 1.0,
                 due_unix: 20,
+                opened_unix: 0,
             },
         )
         .unwrap();
