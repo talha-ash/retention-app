@@ -270,24 +270,6 @@ impl Session {
         })
     }
 
-    pub fn earliest_review(&self, not_before: Unix, offset: i64) -> Option<Unix> {
-        let mut best: Option<i64> = None;
-        for deck in &self.decks {
-            for card in &deck.cards {
-                if card.due_unix.get() == i64::MAX {
-                    continue;
-                }
-                let ready = not_before
-                    .get()
-                    .max(card.due_unix.get())
-                    .max(deck.next_allowed.get());
-                let at = deck.window.earliest_in_window(ready, offset);
-                best = Some(best.map_or(at, |have| have.min(at)));
-            }
-        }
-        best.map(Unix::new)
-    }
-
     /// Puts `(guid, ord)` on the deck so the first grade can land. The due time is the scheduled one.
     #[must_use]
     pub fn ensure_card(
@@ -404,6 +386,48 @@ impl Session {
         self.card(deck, guid, ord).and_then(|card| card.last_grade)
     }
 
+    pub fn clocks(&self) -> Vec<DeckClock> {
+        self.decks
+            .iter()
+            .map(|deck| DeckClock {
+                name: deck.name.as_str().to_string(),
+                start: deck.window.start(),
+                end: deck.window.end(),
+                gap_secs: deck.gap.seconds(),
+                next_allowed: deck.next_allowed.get(),
+            })
+            .collect()
+    }
+
+    pub fn next_show(&self, deck: &str, now: i64, offset: i64) -> Option<NextShow> {
+        let deck = self.decks.iter().find(|item| item.name.as_str() == deck)?;
+        let mut best: Option<(&Card, i64)> = None;
+        for card in &deck.cards {
+            if card.due_unix.get() == i64::MAX {
+                continue;
+            }
+            let ready = now
+                .max(card.due_unix.get())
+                .max(deck.next_allowed.get());
+            let at = deck.window.earliest_in_window(ready, offset);
+            let take = match best {
+                None => true,
+                Some((other, other_at)) => {
+                    (at, card.due_unix, &card.guid, card.ord)
+                        < (other_at, other.due_unix, &other.guid, other.ord)
+                }
+            };
+            if take {
+                best = Some((card, at));
+            }
+        }
+        best.map(|(card, at)| NextShow {
+            guid: card.guid.as_str().to_string(),
+            ord: card.ord.get(),
+            at: Unix::new(at),
+        })
+    }
+
     #[allow(dead_code)]
     fn card(&self, deck: &DeckName, guid: &Guid, ord: CardOrd) -> Option<&Card> {
         self.decks
@@ -415,6 +439,22 @@ impl Session {
                     .find(|card| &card.guid == guid && card.ord == ord)
             })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeckClock {
+    pub name: String,
+    pub start: i32,
+    pub end: i32,
+    pub gap_secs: i64,
+    pub next_allowed: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextShow {
+    pub guid: String,
+    pub ord: i64,
+    pub at: Unix,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

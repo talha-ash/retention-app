@@ -171,17 +171,14 @@ enum Message {
     Quit,
     NewRoot,
     NewDeck,
-    SetInherit,
-    OpenDraft,
+    Run(String),
     StartUp,
     StartDown,
     EndUp,
     EndDown,
     GapUp,
     GapDown,
-    Import,
     ImportDeck,
-    PlaceIn(String),
     Study,
     FilesPicked(Result<Vec<PathBuf>, String>),
     FormSeparator(usize, char),
@@ -298,13 +295,9 @@ impl App {
                 let follow = self.editor.new_deck();
                 self.follow(follow)
             }
-            Message::SetInherit => {
-                self.editor.show_inherit();
-                Task::none()
-            }
-            Message::OpenDraft => {
-                self.editor.show_override();
-                Task::none()
+            Message::Run(name) => {
+                let follow = self.editor.run_deck(&name);
+                self.follow(follow)
             }
             Message::StartUp => {
                 self.editor.nudge(editor::Step::Start, true);
@@ -330,10 +323,6 @@ impl App {
                 self.editor.nudge(editor::Step::Gap, false);
                 Task::none()
             }
-            Message::Import => {
-                self.editor.aim_import(None);
-                Task::perform(choose_files(), Message::FilesPicked)
-            }
             Message::ImportDeck => {
                 let deck = match self.editor.place() {
                     editor::Place::Inside(editor::Focus::Deck(name)) => Some(name.clone()),
@@ -341,10 +330,6 @@ impl App {
                 };
                 self.editor.aim_import(deck);
                 Task::perform(choose_files(), Message::FilesPicked)
-            }
-            Message::PlaceIn(deck) => {
-                self.editor.place_in(deck);
-                Task::none()
             }
             Message::Study => self.study_now(),
             Message::FilesPicked(Ok(paths)) => {
@@ -382,16 +367,7 @@ impl App {
             }
             Message::ConfirmImport => {
                 let follow = self.editor.confirm_import();
-                let task = self.follow(follow);
-                if follow == editor::Follow::Reload {
-                    let today = self.shown_today();
-                    let had = self.editor.status().to_string();
-                    self.editor.set_status(format!(
-                        "{had}\n{} new cards can show today",
-                        today.can_show
-                    ));
-                }
-                task
+                self.follow(follow)
             }
             Message::CancelImport => {
                 self.editor.cancel_import();
@@ -815,16 +791,14 @@ impl App {
 
     fn page_line(&self) -> &'static str {
         match self.editor.place() {
-            editor::Place::Libraries => "Each library has its own cards and schedule.",
+            editor::Place::Libraries => "Each library keeps its own cards.",
             editor::Place::Inside(editor::Focus::Library) => {
-                "Cards from this library appear between these times."
+                "Turn on up to four decks. Each deck keeps its own hours."
             }
             editor::Place::Inside(editor::Focus::Deck(_)) => {
                 "Study these notes now, or import a file into this deck."
             }
-            editor::Place::Inside(editor::Focus::Notes) => {
-                "Import files here, or open a deck and import into that deck."
-            }
+            editor::Place::Inside(editor::Focus::Notes) => "Cards in this library.",
             editor::Place::Settings => "Due cards open in this corner.",
         }
     }
@@ -840,13 +814,28 @@ impl App {
     }
 
     fn root_page(&self) -> Element<'_, Message> {
+        let mut decks = Column::new().spacing(8).width(Length::Fill);
+        for deck in self.editor.catalog().decks() {
+            let label = if deck.schedule.on { "On" } else { "Off" };
+            decks = decks.push(
+                row![
+                    wide(deck.name.clone(), Message::EditDeck(deck.name.clone())),
+                    marked(
+                        label,
+                        deck.schedule.on,
+                        Message::Run(deck.name.clone()),
+                    ),
+                ]
+                .spacing(8),
+            );
+        }
         column![
             text_input("Name", self.editor.name())
                 .on_input(Message::NameChanged)
                 .padding(10)
                 .size(16)
                 .width(Length::Fill),
-            self.schedule_editor(),
+            decks,
             wide("Save", Message::SavePage),
             self.delete_row(),
         ]
@@ -869,24 +858,12 @@ impl App {
                 .padding(10)
                 .size(16)
                 .width(Length::Fill),
-            row![
-                marked(
-                    "Library schedule",
-                    !self.editor.hours().own(),
-                    Message::SetInherit,
-                ),
-                marked(
-                    "Its own schedule",
-                    self.editor.hours().own(),
-                    Message::OpenDraft,
-                ),
-            ]
-            .spacing(8),
+            self.schedule_editor(),
         ]
         .spacing(12)
         .width(Length::Fill);
-        if self.editor.hours().own() {
-            body = body.push(self.schedule_editor());
+        if let Some(draft) = self.editor.draft() {
+            body = body.push(self.import_draft(draft));
         }
         body.push(wide("Save", Message::SavePage))
             .push(self.delete_row())
@@ -943,57 +920,15 @@ impl App {
         if self.editor.catalog().open_id().is_none() {
             return text("Choose a library first.").size(14).color(MUTED).into();
         }
-        let today = self.shown_today();
         let mut list = Column::new().spacing(8).width(Length::Fill);
-        list = list.push(
-            text(format!(
-                "{} of {} new cards shown today",
-                today.count, today.ceiling
-            ))
-            .size(14)
-            .color(FG),
-        );
-        list = list.push(text(format!("{} waiting", today.waiting)).size(14).color(MUTED));
-        if today.unreadable {
-            list = list.push(text("New-card count could not be read.").size(14).color(ACCENT));
-        }
         list = list.push(self.note_list(None));
         list = list.push(wide("Study now", Message::Study));
-        list = list.push(wide("Import", Message::Import));
         list = list.push(wide("Export notes", Message::Export));
-        if let Some(draft) = self.editor.draft() {
-            list = list.push(self.import_draft(draft));
-        }
         list.into()
-    }
-
-    fn shown_today(&self) -> review::Today {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs() as i64)
-            .unwrap_or(0);
-        self.review.today(now, self.offset)
     }
 
     fn import_draft<'a>(&'a self, draft: &'a editor::ImportDraft) -> Element<'a, Message> {
         let mut body = Column::new().spacing(10).width(Length::Fill);
-        if draft.sheets.iter().any(|sheet| !sheet) {
-            let mut decks = Row::new().spacing(8);
-            decks = decks.push(chip(
-                "File's decks",
-                draft.into_deck.is_none(),
-                Message::PlaceIn(String::new()),
-            ));
-            for row in self.editor.catalog().decks() {
-                let on = draft.into_deck.as_deref() == Some(row.name.as_str());
-                decks = decks.push(chip(
-                    row.name.as_str(),
-                    on,
-                    Message::PlaceIn(row.name.clone()),
-                ));
-            }
-            body = body.push(decks);
-        }
         for (index, path) in draft.paths.iter().enumerate() {
             let name = path
                 .file_name()
@@ -1062,7 +997,6 @@ impl App {
             .as_ref()
             .map(|names| names.join(", "))
             .unwrap_or_default();
-        let deck = form.deck.clone().unwrap_or_default();
         let mut kinds = row![
             chip("From the file", form.notetype.is_none(), Message::FormKind(index, None)),
             chip(
@@ -1087,15 +1021,6 @@ impl App {
             form.notetype == Some(retention_popup::NoteKind::Choice),
             Message::FormKind(index, Some(retention_popup::NoteKind::Choice)),
         ));
-        let mut decks = Row::new().spacing(8);
-        for name in self.editor.catalog().decks() {
-            let picked = form.deck.as_deref() == Some(name.name.as_str());
-            decks = decks.push(chip(
-                name.name.as_str(),
-                picked,
-                Message::FormDeck(index, name.name.clone()),
-            ));
-        }
         column![
             row![
                 chip("Tab", form.separator == Some('\t'), Message::FormSeparator(index, '\t')),
@@ -1108,12 +1033,6 @@ impl App {
             ]
             .spacing(8),
             kinds,
-            decks,
-            text_input("New deck", &deck)
-                .on_input(move |value| Message::FormDeck(index, value))
-                .padding(10)
-                .size(14)
-                .width(Length::Fill),
             text_input("Front, Back", &columns)
                 .on_input(move |value| Message::FormColumns(index, value))
                 .padding(10)

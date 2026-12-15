@@ -9,6 +9,7 @@ use zip::write::SimpleFileOptions;
 use crate::format::FormatError;
 use crate::merge::{ApplyReport, Library, apply_apkg, apply_text};
 use crate::model::{Choice, ChoiceId, Note, NoteBody};
+use crate::schedule::{DeckRecord, DeckSchedule, InheritedHours, hours_from_root};
 
 const ROOT_JSON: &str = r#"{"start":540,"end":1080,"gap":45}"#;
 
@@ -224,7 +225,7 @@ fn commit(
     let mut library = load_library(&root.dir)?;
     let report = apply(&mut library).map_err(DiskError::Format)?;
     let decks = merged_decks(&root.dir, library.notes())?;
-    publish_library(root, library.notes(), &render_decks(&decks))?;
+    publish_library(root, library.notes(), &crate::schedule::render_decks(&decks))?;
     Ok(report)
 }
 
@@ -279,10 +280,11 @@ fn activate_temps(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn merged_decks(dir: &Path, notes: &[Note]) -> Result<Vec<DeckFile>, DiskError> {
+fn merged_decks(dir: &Path, notes: &[Note]) -> Result<Vec<DeckRecord>, DiskError> {
     let path = dir.join("decks.json");
     let mut decks = if path.is_file() {
-        parse_decks(&fs::read_to_string(&path).map_err(DiskError::Io)?)?
+        let text = fs::read_to_string(&path).map_err(DiskError::Io)?;
+        crate::schedule::parse_decks(&text, inherited_hours(dir)).map_err(DiskError::Json)?
     } else {
         Vec::new()
     };
@@ -293,12 +295,19 @@ fn merged_decks(dir: &Path, notes: &[Note]) -> Result<Vec<DeckFile>, DiskError> 
         if decks.iter().any(|deck| deck.name == name) {
             continue;
         }
-        decks.push(DeckFile {
+        decks.push(DeckRecord {
             name,
-            delivery: StoredDelivery::Inherit,
+            schedule: DeckSchedule::stopped(),
         });
     }
     Ok(decks)
+}
+
+fn inherited_hours(dir: &Path) -> InheritedHours {
+    match fs::read_to_string(dir.join("root.json")) {
+        Ok(text) => hours_from_root(&text),
+        Err(_) => InheritedHours::stock(),
+    }
 }
 
 fn load_library(dir: &Path) -> Result<Library, DiskError> {
@@ -572,79 +581,6 @@ fn memory_sqlite(rows: &[MemoryRow]) -> Result<Vec<u8>, DiskError> {
         .serialize(rusqlite::MAIN_DB)
         .map_err(DiskError::Sqlite)?;
     Ok(data.to_vec())
-}
-
-struct DeckFile {
-    name: String,
-    delivery: StoredDelivery,
-}
-
-enum StoredDelivery {
-    Inherit,
-    Override { start: i64, end: i64, gap: i64 },
-}
-
-fn parse_decks(text: &str) -> Result<Vec<DeckFile>, DiskError> {
-    let conn = Connection::open_in_memory().map_err(DiskError::Sqlite)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT
-                json_extract(value, '$.name'),
-                json_type(value, '$.delivery'),
-                json_extract(value, '$.delivery'),
-                json_extract(value, '$.delivery.start'),
-                json_extract(value, '$.delivery.end'),
-                json_extract(value, '$.delivery.gap')
-             FROM json_each(?1)",
-        )
-        .map_err(DiskError::Sqlite)?;
-    let rows = stmt
-        .query_map(params![text], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            ))
-        })
-        .map_err(DiskError::Sqlite)?;
-    let mut decks = Vec::new();
-    for row in rows {
-        let (name, kind, raw, start, end, gap) = row.map_err(DiskError::Sqlite)?;
-        let Some(name) = name.filter(|name| !name.is_empty()) else {
-            return Err(DiskError::Json("missing deck name".to_string()));
-        };
-        let delivery = match (kind.as_deref(), raw.as_deref(), start, end, gap) {
-            (Some("text"), Some("inherit"), _, _, _) => StoredDelivery::Inherit,
-            (Some("object"), _, Some(start), Some(end), Some(gap)) => {
-                StoredDelivery::Override { start, end, gap }
-            }
-            _ => return Err(DiskError::Json("bad deck delivery".to_string())),
-        };
-        decks.push(DeckFile { name, delivery });
-    }
-    Ok(decks)
-}
-
-fn render_decks(decks: &[DeckFile]) -> String {
-    let parts: Vec<String> = decks
-        .iter()
-        .map(|deck| {
-            let delivery = match deck.delivery {
-                StoredDelivery::Inherit => r#""inherit""#.to_string(),
-                StoredDelivery::Override { start, end, gap } => {
-                    format!(r#"{{"start":{start},"end":{end},"gap":{gap}}}"#)
-                }
-            };
-            format!(
-                r#"{{"name":"{}","delivery":{delivery}}}"#,
-                json_escape(&deck.name)
-            )
-        })
-        .collect();
-    format!("[{}]", parts.join(","))
 }
 
 fn json_escape(value: &str) -> String {
