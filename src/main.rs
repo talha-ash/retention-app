@@ -34,6 +34,9 @@ const MUTED: Color = Color::from_rgb8(0x93, 0x96, 0xa3);
 const ACCENT: Color = Color::from_rgb8(0x6e, 0x9e, 0xeb);
 const LINE: Color = Color::from_rgb8(0x3c, 0x3f, 0x4a);
 const ON_ACCENT: Color = Color::from_rgb8(0xf7, 0xf8, 0xfb);
+const TREE_ROW: f32 = 34.0;
+const TREE_SPINE: f32 = 8.0;
+const TREE_GUTTER: f32 = 20.0;
 
 fn boot_stream() -> impl iced::futures::Stream<Item = Message> + Send + 'static {
     iced::stream::channel(1, async |mut sender| {
@@ -170,7 +173,9 @@ enum Message {
     Grade(retention_popup::Grade),
     Quit,
     NewRoot,
-    NewDeck,
+    ToggleBranch(String),
+    NewDeckIn(String),
+    OpenDeck(String, String),
     Run(String),
     StartUp,
     StartDown,
@@ -191,8 +196,8 @@ enum Message {
     ConfirmImport,
     CancelImport,
     Export,
-    Libraries,
     Settings,
+    #[allow(dead_code)]
     Notes,
     NameChanged(String),
     SavePage,
@@ -292,8 +297,16 @@ impl App {
                 let follow = self.editor.new_root();
                 self.follow(follow)
             }
-            Message::NewDeck => {
-                let follow = self.editor.new_deck();
+            Message::ToggleBranch(id) => {
+                self.editor.toggle_branch(&id);
+                Task::none()
+            }
+            Message::NewDeckIn(id) => {
+                let follow = self.editor.new_deck_in(&id);
+                self.follow(follow)
+            }
+            Message::OpenDeck(library, deck) => {
+                let follow = self.editor.open_deck(&library, &deck);
                 self.follow(follow)
             }
             Message::Run(name) => {
@@ -381,10 +394,6 @@ impl App {
             Message::Export => {
                 let follow = self.editor.export();
                 self.follow(follow)
-            }
-            Message::Libraries => {
-                self.editor.libraries();
-                Task::none()
             }
             Message::Settings => {
                 self.editor.settings();
@@ -687,27 +696,18 @@ impl App {
     }
 
     fn top_bar(&self) -> Element<'_, Message> {
-        let inside = matches!(self.editor.place(), editor::Place::Inside(_));
-        let open = self.editor.catalog().open_id().map(str::to_string);
-        let mut bar = Row::new()
+        let bar = Row::new()
             .spacing(8)
             .align_y(iced::Alignment::Center)
             .width(Length::Fill)
             .push(text("Retention").size(20).color(FG))
+            .push(Space::new().width(Length::Fill))
+            .push(bar_item("New library", false, Message::NewRoot))
             .push(bar_item(
-                "Libraries",
-                matches!(self.editor.place(), editor::Place::Libraries),
-                Message::Libraries,
+                "Settings",
+                matches!(self.editor.place(), editor::Place::Settings),
+                Message::Settings,
             ));
-        for id in self.editor.catalog().root_ids() {
-            let on = inside && open.as_deref() == Some(id.as_str());
-            bar = bar.push(bar_item(id.clone(), on, Message::EditRoot(id.clone())));
-        }
-        bar = bar.push(bar_item(
-            "Settings",
-            matches!(self.editor.place(), editor::Place::Settings),
-            Message::Settings,
-        ));
         mouse_area(
             container(bar)
                 .width(Length::Fill)
@@ -723,39 +723,49 @@ impl App {
     }
 
     fn rail(&self) -> Element<'_, Message> {
-        let open_here = matches!(self.editor.place(), editor::Place::Inside(_));
-        let notes = matches!(self.editor.place(), editor::Place::Inside(editor::Focus::Notes));
-        let deck_name = match self.editor.place() {
-            editor::Place::Inside(editor::Focus::Deck(name)) => Some(name.clone()),
-            _ => None,
-        };
-        let mut items = Column::new()
-            .spacing(10)
-            .height(Length::Fill)
-            .width(Length::Fill);
-        if open_here {
-            for deck in self.editor.catalog().decks() {
-                let on = deck_name.as_deref() == Some(deck.name.as_str());
-                items = items.push(marked(
-                    deck.name.clone(),
-                    on,
-                    Message::EditDeck(deck.name.clone()),
-                ));
+        let open_id = self.editor.catalog().open_id().map(str::to_string);
+        let place = self.editor.place().clone();
+        let mut tree = Column::new().spacing(6).width(Length::Fill);
+        for branch in self.editor.catalog().branches() {
+            let expanded = self.editor.branch_open(&branch.id);
+            let library_on = open_id.as_deref() == Some(branch.id.as_str())
+                && matches!(place, editor::Place::Inside(editor::Focus::Library));
+            let mut group = Column::new().spacing(0).width(Length::Fill);
+            group = group.push(library_row(
+                &branch.id,
+                expanded,
+                expanded && !branch.decks.is_empty(),
+                library_on,
+            ));
+            if expanded {
+                let count = branch.decks.len();
+                for (index, deck) in branch.decks.iter().enumerate() {
+                    let deck_on = open_id.as_deref() == Some(branch.id.as_str())
+                        && matches!(
+                            &place,
+                            editor::Place::Inside(editor::Focus::Deck(name)) if name == deck
+                        );
+                    group = group.push(deck_row(
+                        &branch.id,
+                        deck,
+                        deck_on,
+                        index + 1 == count,
+                    ));
+                }
             }
-            items = items.push(marked("Notes", notes, Message::Notes));
-            items = items.push(wide("New deck", Message::NewDeck));
-        } else {
-            for id in self.editor.catalog().root_ids() {
-                items = items.push(marked(id.clone(), false, Message::EditRoot(id.clone())));
-            }
-            items = items.push(wide("New library", Message::NewRoot));
+            tree = tree.push(group);
         }
-        items = items.push(Space::new().height(Length::Fill));
-        items = items.push(wide("Quit", Message::Quit));
-        container(items)
-            .width(Length::Fixed(196.0))
+        let body = column![
+            scrollable(tree).width(Length::Fill).height(Length::Fill),
+            wide("Quit", Message::Quit),
+        ]
+        .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill);
+        container(body)
+            .width(Length::Fixed(272.0))
             .height(Length::Fill)
-            .padding(18)
+            .padding(12)
             .style(|_| container::Style {
                 background: Some(Background::Color(SURFACE)),
                 text_color: Some(FG),
@@ -1360,6 +1370,168 @@ fn marked(label: impl Into<String>, on: bool, message: Message) -> Element<'stat
 
 fn bar_item(label: impl Into<String>, on: bool, message: Message) -> Element<'static, Message> {
     nav_button(label, on, message, Length::Shrink)
+}
+
+fn library_row(
+    id: &str,
+    expanded: bool,
+    tail: bool,
+    selected: bool,
+) -> Element<'static, Message> {
+    let mark = if expanded { "▾" } else { "▸" };
+    row![
+        tree_icon(mark, 18.0, Message::ToggleBranch(id.to_string())),
+        library_gutter(tail, selected),
+        tree_name(id.to_string(), selected, Message::EditRoot(id.to_string())),
+        tree_icon("+", 28.0, Message::NewDeckIn(id.to_string())),
+    ]
+    .spacing(2)
+    .height(Length::Fixed(TREE_ROW))
+    .align_y(iced::Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+fn deck_row(library: &str, deck: &str, selected: bool, last: bool) -> Element<'static, Message> {
+    row![
+        Space::new().width(Length::Fixed(18.0)),
+        deck_gutter(selected, last),
+        tree_name(
+            deck.to_string(),
+            selected,
+            Message::OpenDeck(library.to_string(), deck.to_string()),
+        ),
+    ]
+    .spacing(2)
+    .height(Length::Fixed(TREE_ROW))
+    .align_y(iced::Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+fn library_gutter(tail: bool, selected: bool) -> Element<'static, Message> {
+    let spine = column![
+        Space::new().height(Length::Fill),
+        container(tree_dot(7.0, dot_color(selected)))
+            .width(Length::Fixed(TREE_SPINE))
+            .align_x(iced::alignment::Horizontal::Center),
+        spine_rule(tail),
+    ]
+    .spacing(0)
+    .width(Length::Fixed(TREE_SPINE))
+    .height(Length::Fixed(TREE_ROW));
+    container(spine)
+        .width(Length::Fixed(TREE_GUTTER))
+        .height(Length::Fixed(TREE_ROW))
+        .into()
+}
+
+fn deck_gutter(selected: bool, last: bool) -> Element<'static, Message> {
+    let spine = column![spine_rule(true), spine_rule(!last)]
+        .spacing(0)
+        .width(Length::Fixed(TREE_SPINE))
+        .height(Length::Fixed(TREE_ROW));
+    let branch = row![
+        Space::new().width(Length::Fixed((TREE_SPINE - 1.0) / 2.0)),
+        container(rule(Length::Fill, Length::Fixed(1.0)))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(iced::alignment::Vertical::Center),
+        tree_dot(5.0, dot_color(selected)),
+    ]
+    .spacing(0)
+    .align_y(iced::Alignment::Center)
+    .width(Length::Fixed(TREE_GUTTER))
+    .height(Length::Fixed(TREE_ROW));
+    Stack::with_children([spine.into(), branch.into()])
+        .width(Length::Fixed(TREE_GUTTER))
+        .height(Length::Fixed(TREE_ROW))
+        .into()
+}
+
+fn spine_rule(show: bool) -> Element<'static, Message> {
+    let mark: Element<'static, Message> = if show {
+        rule(Length::Fixed(1.0), Length::Fill)
+    } else {
+        Space::new().width(Length::Fill).height(Length::Fill).into()
+    };
+    container(mark)
+        .width(Length::Fixed(TREE_SPINE))
+        .height(Length::Fill)
+        .align_x(iced::alignment::Horizontal::Center)
+        .into()
+}
+
+fn rule(width: Length, height: Length) -> Element<'static, Message> {
+    container(Space::new())
+        .width(width)
+        .height(height)
+        .style(|_| container::Style {
+            background: Some(Background::Color(LINE)),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn tree_dot(size: f32, color: Color) -> Element<'static, Message> {
+    container(Space::new())
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border {
+                color,
+                width: 0.0,
+                radius: (size / 2.0).into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn dot_color(selected: bool) -> Color {
+    if selected { ACCENT } else { MUTED }
+}
+
+fn tree_name(label: String, on: bool, message: Message) -> Element<'static, Message> {
+    button(text(label).size(14).color(if on { ON_ACCENT } else { FG }))
+        .on_press(message)
+        .width(Length::Fill)
+        .padding([4, 6])
+        .style(move |_, status| button::Style {
+            background: if on {
+                Some(Background::Color(ACCENT))
+            } else if status == button::Status::Hovered {
+                Some(Background::Color(Color::from_rgb8(0x2e, 0x30, 0x38)))
+            } else {
+                None
+            },
+            text_color: if on { ON_ACCENT } else { FG },
+            border: Border {
+                radius: 4.0.into(),
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            ..button::Style::default()
+        })
+        .into()
+}
+
+fn tree_icon(label: &'static str, width: f32, message: Message) -> Element<'static, Message> {
+    button(text(label).size(14).color(FG))
+        .on_press(message)
+        .width(Length::Fixed(width))
+        .padding(2)
+        .style(|_, status| button::Style {
+            background: if status == button::Status::Hovered {
+                Some(Background::Color(Color::from_rgb8(0x2e, 0x30, 0x38)))
+            } else {
+                None
+            },
+            text_color: FG,
+            ..button::Style::default()
+        })
+        .into()
 }
 
 fn nav_button(
