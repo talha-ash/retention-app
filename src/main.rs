@@ -36,7 +36,8 @@ const LINE: Color = Color::from_rgb8(0x3c, 0x3f, 0x4a);
 const ON_ACCENT: Color = Color::from_rgb8(0xf7, 0xf8, 0xfb);
 const TREE_ROW: f32 = 34.0;
 const TREE_SPINE: f32 = 8.0;
-const TREE_GUTTER: f32 = 20.0;
+const TREE_TRACK: f32 = 12.0;
+const TREE_GUTTER: f32 = 28.0;
 
 fn boot_stream() -> impl iced::futures::Stream<Item = Message> + Send + 'static {
     iced::stream::channel(1, async |mut sender| {
@@ -48,14 +49,17 @@ fn boot_stream() -> impl iced::futures::Stream<Item = Message> + Send + 'static 
 fn listen(event: iced::Event, _: iced::event::Status, id: iced::window::Id) -> Option<Message> {
     match event {
         iced::Event::Window(iced::window::Event::Opened { .. }) => Some(Message::Opened(id)),
-        iced::Event::Window(
-            iced::window::Event::CloseRequested | iced::window::Event::Closed,
-        ) => Some(Message::CloseRequested(id)),
+        iced::Event::Window(iced::window::Event::CloseRequested | iced::window::Event::Closed) => {
+            Some(Message::CloseRequested(id))
+        }
         _ => None,
     }
 }
 
-const POPUP_SIZE: (u32, u32) = (652, 552);
+const POPUP_SIZE: (u32, u32) = (
+    460 + (2.0 * smoke::PAD) as u32,
+    360 + (2.0 * smoke::PAD) as u32,
+);
 const MARGIN: i32 = 16;
 
 fn main() -> iced_layershell::Result {
@@ -149,6 +153,7 @@ struct App {
     popup_id: Option<iced::window::Id>,
     tray: tray::TrayHandle,
     opened_at: Option<Instant>,
+    shown_at: Instant,
     smoke_time: f32,
 }
 
@@ -241,16 +246,16 @@ impl App {
             popup_id: None,
             tray,
             opened_at: None,
+            shown_at: Instant::now(),
             smoke_time: 0.0,
         }
     }
 
     fn subscription(state: &Self) -> Subscription<Message> {
         let tick = iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick);
-        let smoke = state
-            .popup_id
-            .is_some()
-            .then(|| iced::time::every(Duration::from_millis(32)).map(|_| Message::Glow));
+        let glow = state.popup_id.is_some() || matches!(state.desk.phase(), desk::Phase::Shown(_));
+        let smoke =
+            glow.then(|| iced::time::every(Duration::from_millis(32)).map(|_| Message::Glow));
         Subscription::batch(
             std::iter::once(tick)
                 .chain(smoke)
@@ -275,7 +280,7 @@ impl App {
                 self.tray
                     .set_face(self.review.tray_face(unix_now(), self.offset));
                 task
-            },
+            }
             Message::ShowAnswer => {
                 let _ = self.review.reveal();
                 Task::none()
@@ -287,9 +292,7 @@ impl App {
             Message::Continue => self.commit_review(),
             Message::Grade(grade) => self.grade(grade),
             Message::Glow => {
-                if let Some(start) = self.opened_at {
-                    self.smoke_time = start.elapsed().as_secs_f32();
-                }
+                self.smoke_time = self.shown_at.elapsed().as_secs_f32();
                 Task::none()
             }
             Message::Quit => iced::exit(),
@@ -580,13 +583,11 @@ impl App {
         });
         self.popup_id = Some(id);
         self.opened_at = Some(Instant::now());
-        self.smoke_time = 0.0;
         task
     }
 
     fn close_popup(&mut self) -> Task<Message> {
         self.opened_at = None;
-        self.smoke_time = 0.0;
         match self.popup_id.take() {
             Some(id) => Task::done(Message::RemoveWindow(id)),
             None => Task::none(),
@@ -595,9 +596,14 @@ impl App {
 
     fn view(&self, id: iced::window::Id) -> Element<'_, Message> {
         if self.popup_id == Some(id) {
+            let time = self
+                .opened_at
+                .map(|opened| opened.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
             Stack::with_children([
-                Shader::new(smoke::Smoke {
-                    time: self.smoke_time,
+                Shader::new(smoke::Smoke::Halo {
+                    time,
+                    last_grade: self.review.last_grade(),
                 })
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -649,10 +655,7 @@ impl App {
         for effect in effects {
             match effect {
                 desk::DeskEffect::OpenWindow => {
-                    if matches!(
-                        before.phase(),
-                        desk::Phase::Absent | desk::Phase::Hidden
-                    ) {
+                    if matches!(before.phase(), desk::Phase::Absent | desk::Phase::Hidden) {
                         let (id, task) = Message::base_window_open(
                             iced_layershell::actions::IcedXdgWindowSettings {
                                 size: Some((960, 680)),
@@ -726,7 +729,7 @@ impl App {
         let open_id = self.editor.catalog().open_id().map(str::to_string);
         let place = self.editor.place().clone();
         let mut tree = Column::new().spacing(6).width(Length::Fill);
-        for branch in self.editor.catalog().branches() {
+        for (lane, branch) in self.editor.catalog().branches().iter().enumerate() {
             let expanded = self.editor.branch_open(&branch.id);
             let library_on = open_id.as_deref() == Some(branch.id.as_str())
                 && matches!(place, editor::Place::Inside(editor::Focus::Library));
@@ -736,6 +739,8 @@ impl App {
                 expanded,
                 expanded && !branch.decks.is_empty(),
                 library_on,
+                lane,
+                self.smoke_time,
             ));
             if expanded {
                 let count = branch.decks.len();
@@ -750,6 +755,8 @@ impl App {
                         deck,
                         deck_on,
                         index + 1 == count,
+                        lane,
+                        self.smoke_time,
                     ));
                 }
             }
@@ -835,11 +842,7 @@ impl App {
             decks = decks.push(
                 row![
                     wide(deck.name.clone(), Message::EditDeck(deck.name.clone())),
-                    marked(
-                        label,
-                        deck.schedule.on,
-                        Message::Run(deck.name.clone()),
-                    ),
+                    marked(label, deck.schedule.on, Message::Run(deck.name.clone()),),
                 ]
                 .spacing(8),
             );
@@ -930,7 +933,10 @@ impl App {
             editor::Place::Inside(editor::Focus::Deck(name)) => Some(name.clone()),
             _ => None,
         };
-        if self.review.study_now(deck.as_deref(), unix_now(), self.offset) {
+        if self
+            .review
+            .study_now(deck.as_deref(), unix_now(), self.offset)
+        {
             self.tray
                 .set_face(self.review.tray_face(unix_now(), self.offset));
             self.ensure_popup()
@@ -980,7 +986,11 @@ impl App {
                         .color(FG),
                     );
                     for reason in &file.detail {
-                        body = body.push(text(format!("{}: {reason}", file.name)).size(13).color(MUTED));
+                        body = body.push(
+                            text(format!("{}: {reason}", file.name))
+                                .size(13)
+                                .color(MUTED),
+                        );
                     }
                     for deck in &file.silent {
                         body = body.push(
@@ -1022,7 +1032,11 @@ impl App {
             .map(|names| names.join(", "))
             .unwrap_or_default();
         let mut kinds = row![
-            chip("From the file", form.notetype.is_none(), Message::FormKind(index, None)),
+            chip(
+                "From the file",
+                form.notetype.is_none(),
+                Message::FormKind(index, None)
+            ),
             chip(
                 "Basic",
                 form.notetype == Some(retention_popup::NoteKind::Basic),
@@ -1047,8 +1061,16 @@ impl App {
         ));
         column![
             row![
-                chip("Tab", form.separator == Some('\t'), Message::FormSeparator(index, '\t')),
-                chip("Comma", form.separator == Some(','), Message::FormSeparator(index, ',')),
+                chip(
+                    "Tab",
+                    form.separator == Some('\t'),
+                    Message::FormSeparator(index, '\t')
+                ),
+                chip(
+                    "Comma",
+                    form.separator == Some(','),
+                    Message::FormSeparator(index, ',')
+                ),
                 chip(
                     "Semicolon",
                     form.separator == Some(';'),
@@ -1377,11 +1399,13 @@ fn library_row(
     expanded: bool,
     tail: bool,
     selected: bool,
+    lane: usize,
+    time: f32,
 ) -> Element<'static, Message> {
     let mark = if expanded { "▾" } else { "▸" };
     row![
         tree_icon(mark, 18.0, Message::ToggleBranch(id.to_string())),
-        library_gutter(tail, selected),
+        library_gutter(tail, lane, time),
         tree_name(id.to_string(), selected, Message::EditRoot(id.to_string())),
         tree_icon("+", 28.0, Message::NewDeckIn(id.to_string())),
     ]
@@ -1392,10 +1416,17 @@ fn library_row(
     .into()
 }
 
-fn deck_row(library: &str, deck: &str, selected: bool, last: bool) -> Element<'static, Message> {
+fn deck_row(
+    library: &str,
+    deck: &str,
+    selected: bool,
+    last: bool,
+    lane: usize,
+    time: f32,
+) -> Element<'static, Message> {
     row![
         Space::new().width(Length::Fixed(18.0)),
-        deck_gutter(selected, last),
+        deck_gutter(lane, time, last),
         tree_name(
             deck.to_string(),
             selected,
@@ -1409,35 +1440,33 @@ fn deck_row(library: &str, deck: &str, selected: bool, last: bool) -> Element<'s
     .into()
 }
 
-fn library_gutter(tail: bool, selected: bool) -> Element<'static, Message> {
-    let spine = column![
+fn library_gutter(tail: bool, lane: usize, time: f32) -> Element<'static, Message> {
+    let node = column![
         Space::new().height(Length::Fill),
-        container(tree_dot(7.0, dot_color(selected)))
-            .width(Length::Fixed(TREE_SPINE))
-            .align_x(iced::alignment::Horizontal::Center),
-        spine_rule(tail),
+        folder_icon(lane_bright(lane)),
+        track_vein(tail, lane, time),
     ]
     .spacing(0)
-    .width(Length::Fixed(TREE_SPINE))
+    .width(Length::Fixed(TREE_TRACK))
     .height(Length::Fixed(TREE_ROW));
-    container(spine)
+    container(node)
         .width(Length::Fixed(TREE_GUTTER))
         .height(Length::Fixed(TREE_ROW))
         .into()
 }
 
-fn deck_gutter(selected: bool, last: bool) -> Element<'static, Message> {
-    let spine = column![spine_rule(true), spine_rule(!last)]
+fn deck_gutter(lane: usize, time: f32, last: bool) -> Element<'static, Message> {
+    let spine = column![track_vein(true, lane, time), track_vein(!last, lane, time)]
         .spacing(0)
-        .width(Length::Fixed(TREE_SPINE))
+        .width(Length::Fixed(TREE_TRACK))
         .height(Length::Fixed(TREE_ROW));
     let branch = row![
-        Space::new().width(Length::Fixed((TREE_SPINE - 1.0) / 2.0)),
-        container(rule(Length::Fill, Length::Fixed(1.0)))
+        Space::new().width(Length::Fixed(TREE_TRACK / 2.0)),
+        container(vein(Length::Fill, Length::Fixed(4.0), lane, time))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_y(iced::alignment::Vertical::Center),
-        tree_dot(5.0, dot_color(selected)),
+        card_icon(lane_bright(lane)),
     ]
     .spacing(0)
     .align_y(iced::Alignment::Center)
@@ -1449,48 +1478,94 @@ fn deck_gutter(selected: bool, last: bool) -> Element<'static, Message> {
         .into()
 }
 
-fn spine_rule(show: bool) -> Element<'static, Message> {
+fn track_vein(show: bool, lane: usize, time: f32) -> Element<'static, Message> {
     let mark: Element<'static, Message> = if show {
-        rule(Length::Fixed(1.0), Length::Fill)
+        vein(Length::Fixed(6.0), Length::Fill, lane, time)
     } else {
-        Space::new().width(Length::Fill).height(Length::Fill).into()
+        Space::new()
+            .width(Length::Fixed(6.0))
+            .height(Length::Fill)
+            .into()
     };
-    container(mark)
-        .width(Length::Fixed(TREE_SPINE))
-        .height(Length::Fill)
-        .align_x(iced::alignment::Horizontal::Center)
-        .into()
+    container(
+        container(mark)
+            .width(Length::Fixed(TREE_SPINE))
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center),
+    )
+    .width(Length::Fixed(TREE_TRACK))
+    .height(Length::Fill)
+    .align_x(iced::alignment::Horizontal::Center)
+    .into()
 }
 
-fn rule(width: Length, height: Length) -> Element<'static, Message> {
-    container(Space::new())
+fn vein(width: Length, height: Length, lane: usize, time: f32) -> Element<'static, Message> {
+    Shader::new(smoke::Smoke::Vein { time, lane })
         .width(width)
         .height(height)
-        .style(|_| container::Style {
-            background: Some(Background::Color(LINE)),
-            ..Default::default()
-        })
         .into()
 }
 
-fn tree_dot(size: f32, color: Color) -> Element<'static, Message> {
-    container(Space::new())
-        .width(Length::Fixed(size))
-        .height(Length::Fixed(size))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(color)),
-            border: Border {
-                color,
-                width: 0.0,
-                radius: (size / 2.0).into(),
-            },
-            ..Default::default()
-        })
-        .into()
+fn lane_bright(lane: usize) -> Color {
+    let (_, bright) = smoke::lane(lane);
+    Color::from_rgb(bright[0], bright[1], bright[2])
 }
 
-fn dot_color(selected: bool) -> Color {
-    if selected { ACCENT } else { MUTED }
+fn folder_icon(color: Color) -> Element<'static, Message> {
+    column![
+        container(Space::new())
+            .width(Length::Fixed(7.0))
+            .height(Length::Fixed(3.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(color)),
+                border: Border {
+                    color,
+                    width: 0.0,
+                    radius: 1.0.into(),
+                },
+                ..Default::default()
+            }),
+        container(Space::new())
+            .width(Length::Fixed(TREE_TRACK))
+            .height(Length::Fixed(8.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(color)),
+                border: Border {
+                    color,
+                    width: 0.0,
+                    radius: 1.5.into(),
+                },
+                ..Default::default()
+            }),
+    ]
+    .spacing(0)
+    .width(Length::Fixed(TREE_TRACK))
+    .into()
+}
+
+fn card_icon(color: Color) -> Element<'static, Message> {
+    container(
+        container(Space::new())
+            .width(Length::Fixed(7.0))
+            .height(Length::Fixed(1.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(color)),
+                ..Default::default()
+            }),
+    )
+    .width(Length::Fixed(11.0))
+    .height(Length::Fixed(13.0))
+    .align_x(iced::alignment::Horizontal::Center)
+    .align_y(iced::alignment::Vertical::Center)
+    .style(move |_| container::Style {
+        border: Border {
+            color,
+            width: 1.0,
+            radius: 2.0.into(),
+        },
+        ..Default::default()
+    })
+    .into()
 }
 
 fn tree_name(label: String, on: bool, message: Message) -> Element<'static, Message> {
@@ -1745,7 +1820,10 @@ mod tests {
     #[test]
     fn a_file_uri_becomes_a_path() {
         let plain = ashpd::Uri::parse("file:///home/x/notes.csv").unwrap();
-        assert_eq!(path_from_uri(&plain).unwrap(), PathBuf::from("/home/x/notes.csv"));
+        assert_eq!(
+            path_from_uri(&plain).unwrap(),
+            PathBuf::from("/home/x/notes.csv")
+        );
         let spaced = ashpd::Uri::parse("file://localhost/home/x/my%20notes.txt").unwrap();
         assert_eq!(
             path_from_uri(&spaced).unwrap(),
