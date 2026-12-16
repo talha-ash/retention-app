@@ -65,23 +65,33 @@ pub enum Error {
     Full,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    pub id: String,
+    pub decks: Vec<String>,
+}
+
 pub struct Catalog {
     data_dir: PathBuf,
     roots: Vec<String>,
     open: Option<String>,
     decks: Vec<DeckRow>,
     notes: Vec<NoteLine>,
+    branches: Vec<Branch>,
 }
 
 impl Catalog {
     pub fn load(data_dir: &Path) -> Self {
-        Self {
+        let mut catalog = Self {
             data_dir: data_dir.to_path_buf(),
             roots: list_roots(data_dir),
             open: None,
             decks: Vec::new(),
             notes: Vec::new(),
-        }
+            branches: Vec::new(),
+        };
+        catalog.reload_branches();
+        catalog
     }
 
     pub fn open_id(&self) -> Option<&str> {
@@ -100,6 +110,10 @@ impl Catalog {
         &self.notes
     }
 
+    pub fn branches(&self) -> &[Branch] {
+        &self.branches
+    }
+
     pub fn create_root(&mut self) -> Result<String, Error> {
         let id = fresh_root_id(&self.roots);
         retention_popup::open_root(&self.data_dir, &id).map_err(|_| Error::Failed)?;
@@ -116,6 +130,7 @@ impl Catalog {
         self.open = Some(id.to_string());
         self.decks = decks;
         self.refresh_notes();
+        self.reload_branches();
         Ok(())
     }
 
@@ -129,6 +144,7 @@ impl Catalog {
         });
         self.write_decks(&decks)?;
         self.decks = decks;
+        self.reload_branches();
         Ok(name)
     }
 
@@ -177,7 +193,10 @@ impl Catalog {
         forms: &[retention_popup::SheetForm],
         into_deck: Option<&str>,
     ) -> Result<ImportPlan, String> {
-        let id = self.open.clone().ok_or_else(|| "Choose a library first.".to_string())?;
+        let id = self
+            .open
+            .clone()
+            .ok_or_else(|| "Choose a library first.".to_string())?;
         let mut total = 0u64;
         for path in paths {
             let len = std::fs::metadata(path)
@@ -188,7 +207,8 @@ impl Catalog {
         if total > 32 * 1024 * 1024 {
             return Err("The selected files are larger than 32 MiB".to_string());
         }
-        let root = retention_popup::open_root(&self.data_dir, &id).map_err(|err| err.to_string())?;
+        let root =
+            retention_popup::open_root(&self.data_dir, &id).map_err(|err| err.to_string())?;
         let mut library = retention_popup::Library::new();
         for note in retention_popup::load_library_notes(&root).map_err(|err| err.to_string())? {
             library.insert(note, None);
@@ -232,16 +252,19 @@ impl Catalog {
                 }
             } else {
                 let bytes = std::fs::read(path).map_err(|err| format!("{name}: {err}"))?;
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|_| format!("{name} is not utf-8"))?;
-                let mut form = forms.get(index).cloned().unwrap_or(retention_popup::SheetForm {
-                    separator: None,
-                    notetype: None,
-                    deck: None,
-                    columns: None,
-                    row1_names: false,
-                    duplicate: retention_popup::Duplicate::Update { same_deck: false },
-                });
+                let text =
+                    std::str::from_utf8(&bytes).map_err(|_| format!("{name} is not utf-8"))?;
+                let mut form = forms
+                    .get(index)
+                    .cloned()
+                    .unwrap_or(retention_popup::SheetForm {
+                        separator: None,
+                        notetype: None,
+                        deck: None,
+                        columns: None,
+                        row1_names: false,
+                        duplicate: retention_popup::Duplicate::Update { same_deck: false },
+                    });
                 if let Some(target) = into_deck {
                     form.deck = Some(target.to_string());
                 }
@@ -287,13 +310,18 @@ impl Catalog {
         if !plan.can_confirm {
             return Err("Confirm is off until the refused rows are left out.".to_string());
         }
-        let id = self.open.clone().ok_or_else(|| "Choose a library first.".to_string())?;
-        let root = retention_popup::open_root(&self.data_dir, &id).map_err(|err| err.to_string())?;
+        let id = self
+            .open
+            .clone()
+            .ok_or_else(|| "Choose a library first.".to_string())?;
+        let root =
+            retention_popup::open_root(&self.data_dir, &id).map_err(|err| err.to_string())?;
         retention_popup::publish_library(&root, &plan.notes, &plan.decks_json)
             .map_err(|err| err.to_string())?;
         self.decks = read_decks(&self.data_dir.join("roots").join(id))
             .map_err(|_| "The deck list could not be read.".to_string())?;
         self.refresh_notes();
+        self.reload_branches();
         Ok(())
     }
 
@@ -309,6 +337,7 @@ impl Catalog {
         if self.open.as_deref() == Some(from) {
             self.open = Some(to);
         }
+        self.reload_branches();
         Ok(())
     }
 
@@ -321,6 +350,7 @@ impl Catalog {
             self.decks.clear();
             self.notes.clear();
         }
+        self.reload_branches();
         Ok(())
     }
 
@@ -376,6 +406,7 @@ impl Catalog {
         self.write_decks(&decks)?;
         self.decks = decks;
         self.refresh_notes();
+        self.reload_branches();
         Ok(())
     }
 
@@ -397,7 +428,25 @@ impl Catalog {
         self.write_decks(&decks)?;
         self.decks = decks;
         self.refresh_notes();
+        self.reload_branches();
         Ok(())
+    }
+
+    fn reload_branches(&mut self) {
+        let open = self.open.clone();
+        let roots = self.root_ids().to_vec();
+        let mut branches = Vec::with_capacity(roots.len());
+        for id in roots {
+            let decks = if open.as_deref() == Some(id.as_str()) {
+                self.decks.iter().map(|deck| deck.name.clone()).collect()
+            } else {
+                read_decks(&self.data_dir.join("roots").join(&id))
+                    .map(|rows| rows.into_iter().map(|row| row.name).collect())
+                    .unwrap_or_default()
+            };
+            branches.push(Branch { id, decks });
+        }
+        self.branches = branches;
     }
 
     fn refresh_notes(&mut self) {
@@ -707,7 +756,12 @@ mod tests {
     fn row(name: &str, on: bool, start: i64, end: i64, gap: i64) -> DeckRow {
         DeckRow {
             name: name.into(),
-            schedule: retention_popup::DeckSchedule { on, start, end, gap },
+            schedule: retention_popup::DeckSchedule {
+                on,
+                start,
+                end,
+                gap,
+            },
         }
     }
 
@@ -742,7 +796,11 @@ mod tests {
         assert_eq!(catalog.set_on(&names[4], true), Err(Error::Full));
         assert!(!catalog.decks()[4].schedule.on);
         assert_eq!(
-            catalog.decks().iter().filter(|deck| deck.schedule.on).count(),
+            catalog
+                .decks()
+                .iter()
+                .filter(|deck| deck.schedule.on)
+                .count(),
             4
         );
         assert_eq!(reopen(&dir, "r1").decks()[4].schedule.on, false);
@@ -755,7 +813,11 @@ mod tests {
         let mut catalog = Catalog::load(&dir);
         catalog.create_root().unwrap();
         let root = dir.join("roots/r1");
-        std::fs::write(root.join("root.json"), r#"{"start":540,"end":1080,"gap_seconds":90}"#).unwrap();
+        std::fs::write(
+            root.join("root.json"),
+            r#"{"start":540,"end":1080,"gap_seconds":90}"#,
+        )
+        .unwrap();
         std::fs::write(
             root.join("decks.json"),
             r#"[
@@ -773,7 +835,11 @@ mod tests {
         assert!(catalog.decks()[2].schedule.on && catalog.decks()[3].schedule.on);
         assert_eq!(catalog.decks()[4], row("E", false, 540, 1080, 1));
         assert_eq!(
-            catalog.decks().iter().filter(|deck| deck.schedule.on).count(),
+            catalog
+                .decks()
+                .iter()
+                .filter(|deck| deck.schedule.on)
+                .count(),
             4
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -785,7 +851,10 @@ mod tests {
         let mut catalog = Catalog::load(&dir);
         catalog.create_root().unwrap();
         catalog.create_deck().unwrap();
-        assert_eq!(catalog.set_hours("Deck", 540, 540, 45), Err(Error::BadWindow));
+        assert_eq!(
+            catalog.set_hours("Deck", 540, 540, 45),
+            Err(Error::BadWindow)
+        );
         assert_eq!(catalog.decks(), &[row("Deck", false, 540, 1080, 45)]);
         assert_eq!(reopen(&dir, "r1").decks(), catalog.decks());
         let _ = std::fs::remove_dir_all(dir);
@@ -801,7 +870,10 @@ mod tests {
         let text = std::fs::read_to_string(&exported).unwrap();
         assert!(text.contains("abc123XYZ0"));
         assert_eq!(exported, dir.join("exports/r1.txt"));
-        assert_eq!(catalog.decks(), &[row("Spanish::Verbs", false, 540, 1080, 45)]);
+        assert_eq!(
+            catalog.decks(),
+            &[row("Spanish::Verbs", false, 540, 1080, 45)]
+        );
         commit_file(&mut catalog, &dir, include_str!("../fixtures/basic.txt"));
         assert_eq!(catalog.decks().len(), 1);
         assert_eq!(catalog.decks()[0].name, "Spanish::Verbs");
@@ -813,6 +885,35 @@ mod tests {
                 row("Deck", false, 540, 1080, 45),
             ]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn branches_list_each_library_and_its_decks() {
+        let dir = temp_dir();
+        let mut catalog = Catalog::load(&dir);
+        assert_eq!(catalog.create_root().unwrap(), "r1");
+        assert_eq!(catalog.create_deck().unwrap(), "Deck");
+        assert_eq!(catalog.create_root().unwrap(), "r2");
+        assert_eq!(catalog.create_deck().unwrap(), "Deck");
+        let expected = [
+            Branch {
+                id: "r1".into(),
+                decks: vec!["Deck".into()],
+            },
+            Branch {
+                id: "r2".into(),
+                decks: vec!["Deck".into()],
+            },
+        ];
+        assert_eq!(catalog.branches(), &expected);
+        assert_eq!(Catalog::load(&dir).branches(), &expected);
+        assert_eq!(catalog.open_id(), Some("r2"));
+        catalog.delete_deck("Deck").unwrap();
+        assert_eq!(catalog.branches()[0].id, "r1");
+        assert_eq!(catalog.branches()[0].decks, vec!["Deck".to_string()]);
+        assert_eq!(catalog.branches()[1].id, "r2");
+        assert!(catalog.branches()[1].decks.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -931,10 +1032,7 @@ mod tests {
         let after = retention_popup::load_library_notes(&root).unwrap();
         assert_eq!(after[0].deck.as_str(), "Spanish::Verbs");
         assert_eq!(after[0].seq, before[0].seq);
-        assert_eq!(
-            retention_popup::memory_rows(&root).unwrap()[0].due_unix,
-            20
-        );
+        assert_eq!(retention_popup::memory_rows(&root).unwrap()[0].due_unix, 20);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -982,8 +1080,15 @@ mod tests {
         let decks = std::fs::read(root.join("decks.json")).unwrap();
         let bad = dir.join("bad.txt");
         std::fs::write(&bad, "\"open\n").unwrap();
-        assert!(catalog.plan_import(&[dir.join("basic.txt"), bad], &[], None).is_err());
-        assert_eq!(std::fs::read(root.join("collection.anki21")).unwrap(), notes);
+        assert!(
+            catalog
+                .plan_import(&[dir.join("basic.txt"), bad], &[], None)
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(root.join("collection.anki21")).unwrap(),
+            notes
+        );
         assert_eq!(std::fs::read(root.join("decks.json")).unwrap(), decks);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1045,10 +1150,12 @@ mod tests {
         catalog.commit_import(&placed).unwrap();
         assert_eq!(catalog.notes().len(), 2);
         assert!(catalog.notes().iter().all(|line| line.deck == "Deck"));
-        assert!(catalog
-            .notes()
-            .iter()
-            .any(|line| line.prompt.contains("three cases")));
+        assert!(
+            catalog
+                .notes()
+                .iter()
+                .any(|line| line.prompt.contains("three cases"))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

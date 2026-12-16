@@ -67,7 +67,7 @@ The countdown journey is gone. `prove-show-card` exits with that message and can
 
 Write proof under `.cursor/skills/verify-retention-popup/evidence/<run-id>/`. Cleanup must not delete that directory.
 
-For a UI action, keep the screenshot from before the action and the screenshot after it, plus the OCR text of the result and the `hyprctl layers` JSON. The due card has to show up as a `retention-card` layer. The card's center has to sit in the top-right half of the monitor that owns it when the chosen corner is top right. The card surface keeps 96 pixels of transparent padding around the gold card, so card OCR is the inner crop. The prompt is the note front.
+For a UI action, keep the screenshot from before the action and the screenshot after it, plus the OCR text of the result and the `hyprctl layers` JSON. The due card has to show up as a `retention-card` layer. The card's center has to sit in the top-right half of the monitor that owns it when the chosen corner is top right. The card surface keeps 128 pixels of transparent padding around the gold card, so card OCR is the inner crop. The prompt is the note front.
 
 Drive the real buttons. Do not call `App::update` from a test and present that as this proof. There is no test-only endpoint and no dry-run. The process really does open a surface on the logged-in session.
 

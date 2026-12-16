@@ -1,5 +1,6 @@
 //! The library screen. The saved rows stay in `Catalog`. This owns the unsaved draft.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::library::{self, Catalog};
@@ -84,6 +85,7 @@ pub struct Editor {
     draft: Option<ImportDraft>,
     import_target: Option<String>,
     cards_open: bool,
+    collapsed: HashSet<String>,
 }
 
 impl Editor {
@@ -103,6 +105,45 @@ impl Editor {
             draft: None,
             import_target: None,
             cards_open: false,
+            collapsed: HashSet::new(),
+        }
+    }
+
+    pub fn branch_open(&self, id: &str) -> bool {
+        !self.collapsed.contains(id)
+    }
+
+    pub fn toggle_branch(&mut self, id: &str) {
+        if !self.collapsed.remove(id) {
+            self.collapsed.insert(id.to_string());
+        }
+    }
+
+    pub fn new_deck_in(&mut self, id: &str) -> Follow {
+        self.collapsed.remove(id);
+        if self.catalog.open_id() != Some(id) {
+            let follow = self.open_root(id);
+            if follow != Follow::Reload {
+                return follow;
+            }
+        }
+        self.new_deck()
+    }
+
+    pub fn open_deck(&mut self, library: &str, deck: &str) -> Follow {
+        self.collapsed.remove(library);
+        let switched = self.catalog.open_id() != Some(library);
+        if switched {
+            let follow = self.open_root(library);
+            if follow != Follow::Reload {
+                return follow;
+            }
+        }
+        self.edit_deck(deck);
+        if switched {
+            Follow::Reload
+        } else {
+            Follow::Stay
         }
     }
 
@@ -358,7 +399,11 @@ impl Editor {
     pub fn set_deck(&mut self, index: usize, deck: String) {
         if let Some(form) = self.form_mut(index) {
             let trimmed = deck.trim().to_string();
-            form.deck = if trimmed.is_empty() { None } else { Some(trimmed) };
+            form.deck = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
         }
         self.replan();
     }
@@ -370,7 +415,11 @@ impl Editor {
                 .map(|name| name.trim().to_string())
                 .filter(|name| !name.is_empty())
                 .collect();
-            form.columns = if columns.is_empty() { None } else { Some(columns) };
+            form.columns = if columns.is_empty() {
+                None
+            } else {
+                Some(columns)
+            };
         }
         self.replan();
     }
@@ -440,7 +489,9 @@ impl Editor {
         let paths = draft.paths.clone();
         let forms = draft.forms.clone();
         let into_deck = draft.into_deck.clone();
-        let plan = self.catalog.plan_import(&paths, &forms, into_deck.as_deref());
+        let plan = self
+            .catalog
+            .plan_import(&paths, &forms, into_deck.as_deref());
         let faces = preview_faces(&paths, &forms);
         let Some(draft) = self.draft.as_mut() else {
             return;
@@ -451,7 +502,10 @@ impl Editor {
 
     pub fn ask_delete(&mut self) {
         self.pending = match &self.place {
-            Place::Inside(Focus::Library) => self.catalog.open_id().map(|id| Pending::Root(id.to_string())),
+            Place::Inside(Focus::Library) => self
+                .catalog
+                .open_id()
+                .map(|id| Pending::Root(id.to_string())),
             Place::Inside(Focus::Deck(_)) => self.selected.clone().map(Pending::Deck),
             _ => None,
         };
@@ -470,7 +524,7 @@ impl Editor {
                 let removed = self.catalog.delete_root(&id);
                 let follow = self.accept(removed);
                 if follow == Follow::Reload && self.catalog.open_id().is_none() {
-                    self.place = Place::Libraries;
+                    self.libraries();
                     self.selected = None;
                     Follow::ReloadAndClose
                 } else {
@@ -600,7 +654,14 @@ fn face_preview(file: &retention_popup::TextFile) -> String {
             .filter(|name| {
                 !matches!(
                     *name,
-                    "Front" | "Back" | "Text" | "Prompt" | "Choices" | "Correct" | "Explain" | "guid"
+                    "Front"
+                        | "Back"
+                        | "Text"
+                        | "Prompt"
+                        | "Choices"
+                        | "Correct"
+                        | "Explain"
+                        | "guid"
                 )
             })
             .collect();
@@ -764,10 +825,7 @@ mod tests {
         assert_eq!(editor.save_page(), Follow::Stay);
         assert_eq!(editor.status(), "The end has to be after the start.");
         assert_eq!(editor.catalog().decks()[0].schedule.end, 1080);
-        assert!(matches!(
-            editor.place(),
-            Place::Inside(Focus::Deck(_))
-        ));
+        assert!(matches!(editor.place(), Place::Inside(Focus::Deck(_))));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -801,6 +859,58 @@ mod tests {
         assert!(editor.catalog().open_id().is_none());
         assert!(!editor.catalog().root_ids().contains(&id));
         assert!(matches!(editor.place(), Place::Libraries));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_deck_in_adds_the_deck_in_that_library() {
+        let dir = scratch();
+        let mut editor = Editor::load(&dir);
+        assert_eq!(editor.new_root(), Follow::Reload);
+        assert_eq!(editor.new_root(), Follow::Reload);
+        assert_eq!(editor.catalog().open_id(), Some("r2"));
+        editor.toggle_branch("r1");
+        assert_eq!(editor.new_deck_in("r1"), Follow::Reload);
+        assert!(editor.branch_open("r1"));
+        assert_eq!(editor.catalog().open_id(), Some("r1"));
+        assert_eq!(editor.selected(), Some("Deck"));
+        let branches = editor.catalog().branches();
+        assert_eq!(branches[0].id, "r1");
+        assert_eq!(branches[0].decks, vec!["Deck".to_string()]);
+        assert_eq!(branches[1].id, "r2");
+        assert!(branches[1].decks.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_deck_selects_that_deck_in_its_library() {
+        let dir = scratch();
+        let mut editor = Editor::load(&dir);
+        assert_eq!(editor.new_root(), Follow::Reload);
+        assert_eq!(editor.new_deck(), Follow::Reload);
+        assert_eq!(editor.new_root(), Follow::Reload);
+        assert_eq!(editor.catalog().open_id(), Some("r2"));
+        editor.toggle_branch("r1");
+        assert_eq!(editor.open_deck("r1", "Deck"), Follow::Reload);
+        assert!(editor.branch_open("r1"));
+        assert_eq!(editor.selected(), Some("Deck"));
+        assert_eq!(
+            editor.place(),
+            &Place::Inside(Focus::Deck("Deck".to_string()))
+        );
+        assert_eq!(editor.catalog().open_id(), Some("r1"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_branch_starts_open_and_toggles_shut() {
+        let dir = scratch();
+        let mut editor = Editor::load(&dir);
+        assert!(editor.branch_open("r1"));
+        editor.toggle_branch("r1");
+        assert!(!editor.branch_open("r1"));
+        editor.toggle_branch("r1");
+        assert!(editor.branch_open("r1"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
