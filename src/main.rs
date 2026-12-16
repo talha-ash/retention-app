@@ -36,9 +36,9 @@ const LINE: Color = Color::from_rgb8(0x3c, 0x3f, 0x4a);
 const ON_ACCENT: Color = Color::from_rgb8(0xf7, 0xf8, 0xfb);
 const QUIET: Color = Color::from_rgb8(0x2e, 0x30, 0x38);
 const KEEP_FILL: Color = Color::from_rgb8(0x24, 0x32, 0x4a);
-const DANGER: Color = Color::from_rgb8(0x8a, 0x3a, 0x3a);
-const DANGER_INK: Color = Color::from_rgb8(0xc4, 0x6a, 0x6a);
-const DANGER_HOVER: Color = Color::from_rgb8(0x3a, 0x22, 0x24);
+const DANGER: Color = Color::from_rgb8(0xc4, 0x3c, 0x44);
+const DANGER_HOVER: Color = Color::from_rgb8(0xd2, 0x4a, 0x52);
+const DANGER_HOT: Color = Color::from_rgb8(0xe6, 0x58, 0x5e);
 const DANGER_ON: Color = Color::from_rgb8(0xff, 0xf4, 0xf2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1460,52 +1460,40 @@ fn role_mark(color: Color) -> Element<'static, Message> {
         .into()
 }
 
-fn role_ink(role: Role, filled: bool) -> Color {
+fn role_ink(role: Role, _filled: bool) -> Color {
     match role {
         Role::Study => ON_ACCENT,
-        Role::Danger if filled => DANGER_ON,
-        Role::Danger => DANGER_INK,
+        Role::Danger => DANGER_ON,
         Role::Keep | Role::File | Role::Nudge => FG,
     }
 }
 
-fn mark_color(role: Role, filled: bool) -> Color {
+fn mark_color(role: Role, _filled: bool) -> Color {
     match role {
         Role::Study => ON_ACCENT,
         Role::Keep => ACCENT,
         Role::File | Role::Nudge => LINE,
-        Role::Danger if filled => DANGER_ON,
-        Role::Danger => DANGER,
+        Role::Danger => DANGER_ON,
     }
 }
 
 fn danger_style(filled: bool, status: button::Status) -> button::Style {
-    if filled {
-        button::Style {
-            background: Some(Background::Color(DANGER)),
-            text_color: DANGER_ON,
-            border: Border {
-                radius: 10.0.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            ..button::Style::default()
-        }
+    let color = if filled {
+        DANGER_HOT
+    } else if status == button::Status::Hovered {
+        DANGER_HOVER
     } else {
-        button::Style {
-            background: if status == button::Status::Hovered {
-                Some(Background::Color(DANGER_HOVER))
-            } else {
-                None
-            },
-            text_color: DANGER_INK,
-            border: Border {
-                radius: 10.0.into(),
-                width: 1.0,
-                color: DANGER,
-            },
-            ..button::Style::default()
-        }
+        DANGER
+    };
+    button::Style {
+        background: Some(Background::Color(color)),
+        text_color: DANGER_ON,
+        border: Border {
+            radius: 10.0.into(),
+            width: 0.0,
+            color: Color::TRANSPARENT,
+        },
+        ..button::Style::default()
     }
 }
 
