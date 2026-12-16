@@ -22,6 +22,7 @@ CREATE TABLE memory (
   stability_fast REAL NOT NULL,
   due_unix INTEGER NOT NULL,
   opened_unix INTEGER NOT NULL DEFAULT 0,
+  grade INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (guid, ord)
 );
 ";
@@ -96,6 +97,7 @@ pub struct MemoryRow {
     pub stability_fast: f32,
     pub due_unix: i64,
     pub opened_unix: i64,
+    pub grade: u8,
 }
 
 pub fn open_root(data_dir: &Path, root_id: &str) -> Result<Root, DiskError> {
@@ -539,9 +541,10 @@ fn read_memory(dir: &Path) -> Result<Vec<MemoryRow>, DiskError> {
     )
     .map_err(DiskError::Sqlite)?;
     ensure_opened_column(&conn)?;
+    ensure_grade_column(&conn)?;
     let mut stmt = conn
         .prepare(
-            "SELECT guid, ord, stability, difficulty, stability_fast, due_unix, opened_unix
+            "SELECT guid, ord, stability, difficulty, stability_fast, due_unix, opened_unix, grade
              FROM memory ORDER BY guid, ord",
         )
         .map_err(DiskError::Sqlite)?;
@@ -555,6 +558,7 @@ fn read_memory(dir: &Path) -> Result<Vec<MemoryRow>, DiskError> {
                 stability_fast: row.get(4)?,
                 due_unix: row.get(5)?,
                 opened_unix: row.get(6)?,
+                grade: row.get(7)?,
             })
         })
         .map_err(DiskError::Sqlite)?;
@@ -582,14 +586,34 @@ fn ensure_opened_column(conn: &Connection) -> Result<(), DiskError> {
     Ok(())
 }
 
+fn ensure_grade_column(conn: &Connection) -> Result<(), DiskError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(memory)")
+        .map_err(DiskError::Sqlite)?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(DiskError::Sqlite)?;
+    for name in names {
+        if name.map_err(DiskError::Sqlite)? == "grade" {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        "ALTER TABLE memory ADD COLUMN grade INTEGER NOT NULL DEFAULT 0",
+        [],
+    )
+    .map_err(DiskError::Sqlite)?;
+    Ok(())
+}
+
 fn memory_sqlite(rows: &[MemoryRow]) -> Result<Vec<u8>, DiskError> {
     let conn = Connection::open_in_memory().map_err(DiskError::Sqlite)?;
     conn.execute_batch(MEMORY_SCHEMA)
         .map_err(DiskError::Sqlite)?;
     for row in rows {
         conn.execute(
-            "INSERT INTO memory (guid, ord, stability, difficulty, stability_fast, due_unix, opened_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO memory (guid, ord, stability, difficulty, stability_fast, due_unix, opened_unix, grade)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 row.guid,
                 row.ord,
@@ -597,7 +621,8 @@ fn memory_sqlite(rows: &[MemoryRow]) -> Result<Vec<u8>, DiskError> {
                 row.difficulty,
                 row.stability_fast,
                 row.due_unix,
-                row.opened_unix
+                row.opened_unix,
+                row.grade
             ],
         )
         .map_err(DiskError::Sqlite)?;
@@ -869,6 +894,7 @@ a\tback\taaaaaaaaaaaaaaaa
                 stability_fast: 1.0,
                 due_unix: 99,
                 opened_unix: 0,
+                grade: 0,
             },
         )
         .unwrap();
@@ -952,6 +978,42 @@ hablar\tto speak\tabc123XYZ0
         assert_eq!(rows[0].guid, "abc123XYZ0");
         assert_eq!(rows[0].due_unix, 99);
         assert_eq!(rows[0].opened_unix, 0);
+        assert_eq!(rows[0].grade, 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_old_memory_file_reads_grade_as_zero() {
+        let dir = temp_dir();
+        let root = super::open_root(&dir, "basic").unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memory (
+              guid TEXT NOT NULL,
+              ord INTEGER NOT NULL,
+              stability REAL NOT NULL,
+              difficulty REAL NOT NULL,
+              stability_fast REAL NOT NULL,
+              due_unix INTEGER NOT NULL,
+              opened_unix INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY (guid, ord)
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memory (guid, ord, stability, difficulty, stability_fast, due_unix, opened_unix)
+             VALUES ('abc123XYZ0', 0, 1.0, 2.0, 1.0, 99, 42)",
+            [],
+        )
+        .unwrap();
+        let data = conn.serialize(rusqlite::MAIN_DB).unwrap();
+        fs::write(root.dir.join("memory.sqlite"), data.to_vec()).unwrap();
+        let rows = super::memory_rows(&root).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].guid, "abc123XYZ0");
+        assert_eq!(rows[0].due_unix, 99);
+        assert_eq!(rows[0].opened_unix, 42);
+        assert_eq!(rows[0].grade, 0);
         let _ = fs::remove_dir_all(dir);
     }
 

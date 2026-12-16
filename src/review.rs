@@ -428,6 +428,19 @@ impl Review {
         self.open.as_ref().map(view_card)
     }
 
+    pub fn last_grade(&self) -> Option<Grade> {
+        let open = self.open.as_ref()?;
+        let loaded = if self.draining() && self.hold.root_id() != self.loaded_root.as_deref() {
+            self.hold_study.as_ref()
+        } else {
+            self.session.as_ref()
+        }?;
+        let deck = session::DeckName::new(open.deck.clone())?;
+        let guid = session::Guid::new(open.guid.clone())?;
+        let ord = session::CardOrd::new(open.ord)?;
+        loaded.session.last_grade(&deck, &guid, ord)
+    }
+
     pub fn blocks_corner(&self) -> bool {
         self.hold.blocks_corner()
     }
@@ -1090,6 +1103,12 @@ impl Loaded {
             stability_fast: scheduled.memory.stability_fast,
             due_unix: scheduled.due_unix,
             opened_unix: now,
+            grade: match grade {
+                Grade::Again => 1,
+                Grade::Hard => 2,
+                Grade::Good => 3,
+                Grade::Easy => 4,
+            },
         };
         if retention_popup::write_memory_row(&self.root, &row).is_err() {
             return Save::Held;
@@ -1364,7 +1383,8 @@ fn faces_of(
             let ord = session::CardOrd::new(0)?;
             let due = due_of(rows, defers, deck, guid_str, 0).unwrap_or(i64::MAX);
             let card = session::Card::new(guid, ord, session::Unix::new(due))
-                .with_opened(session::Unix::new(opened_of(rows, guid_str, 0)));
+                .with_opened(session::Unix::new(opened_of(rows, guid_str, 0)))
+                .with_grade(grade_of(rows, guid_str, 0));
             out.push((
                 card,
                 Face {
@@ -1400,7 +1420,8 @@ fn side(
     let card_ord = session::CardOrd::new(ord)?;
     let due = due_of(rows, defers, deck, guid_str, ord).unwrap_or(i64::MAX);
     let card = session::Card::new(guid.clone(), card_ord, session::Unix::new(due))
-        .with_opened(session::Unix::new(opened_of(rows, guid_str, ord)));
+        .with_opened(session::Unix::new(opened_of(rows, guid_str, ord)))
+        .with_grade(grade_of(rows, guid_str, ord));
     Some((
         card,
         Face {
@@ -1441,6 +1462,20 @@ fn opened_of(rows: &[retention_popup::MemoryRow], guid: &str, ord: i64) -> i64 {
         .find(|row| row.guid == guid && row.ord == ord)
         .map(|row| row.opened_unix)
         .unwrap_or(0)
+}
+
+fn grade_of(rows: &[retention_popup::MemoryRow], guid: &str, ord: i64) -> Option<Grade> {
+    let stored = rows
+        .iter()
+        .find(|row| row.guid == guid && row.ord == ord)?
+        .grade;
+    match stored {
+        1 => Some(Grade::Again),
+        2 => Some(Grade::Hard),
+        3 => Some(Grade::Good),
+        4 => Some(Grade::Easy),
+        _ => None,
+    }
 }
 
 fn cloze_sides(text: &str) -> (String, String) {
@@ -2006,6 +2041,7 @@ ahora\tnow\talphaGuid0001
                 stability_fast: 1.0,
                 due_unix: NOW,
                 opened_unix: 0,
+                grade: 0,
             },
         )
         .unwrap();
@@ -2019,6 +2055,7 @@ ahora\tnow\talphaGuid0001
                 stability_fast: 1.0,
                 due_unix: NOW + 65,
                 opened_unix: 0,
+                grade: 0,
             },
         )
         .unwrap();
@@ -2156,6 +2193,7 @@ beta\tb\tbGuid0000000001
                     stability_fast: 1.0,
                     due_unix: due,
                     opened_unix: 0,
+                    grade: 0,
                 },
             )
             .unwrap();
@@ -2211,6 +2249,7 @@ seen\told\tseenGuid0000001
                 stability_fast: 1.0,
                 due_unix: at,
                 opened_unix: 0,
+                grade: 0,
             },
         )
         .unwrap();
@@ -2281,6 +2320,7 @@ closed\tno\toffGuid0000001
                     stability_fast: 1.0,
                     due_unix: due,
                     opened_unix: 0,
+                    grade: 0,
                 },
             )
             .unwrap();
@@ -2342,6 +2382,7 @@ luego\tlater\tbetaGuid00001
                     stability_fast: 1.0,
                     due_unix: NOW,
                     opened_unix: 0,
+                    grade: 0,
                 },
             )
             .unwrap();
@@ -2406,6 +2447,70 @@ The {{c1::capital::city}} is {{c2::Paris}}.\tclozeGuid01
         assert_eq!(rows[0].stability_fast, scheduled.memory.stability_fast);
         assert_eq!(shown(&dir, "fixture"), NOW + 60);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_saved_grade_reads_back_as_the_one_pressed() {
+        let dir = import(
+            "fixture",
+            include_str!("../fixtures/basic.txt"),
+            ROOT_SECONDS,
+            None,
+        );
+        let mut review = Review::new();
+        assert!(review.load(&dir, "fixture"));
+        assert_open_prompt(&mut review, NOW, "hablar");
+        assert_eq!(review.grade(Grade::Hard, NOW), Save::Done);
+        let root = retention_popup::open_root(&dir, "fixture").unwrap();
+        let rows = retention_popup::memory_rows(&root).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].guid, "abc123XYZ0");
+        assert_eq!(rows[0].grade, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_card_built_from_a_row_reports_that_grade_when_it_opens() {
+        let easy = import(
+            "fixture",
+            include_str!("../fixtures/basic.txt"),
+            ROOT_SECONDS,
+            None,
+        );
+        write_grade(&easy, "abc123XYZ0", 4);
+        let mut review = Review::new();
+        assert_eq!(review.last_grade(), None);
+        assert!(review.load(&easy, "fixture"));
+        assert_open_prompt(&mut review, NOW, "hablar");
+        assert_eq!(review.last_grade(), Some(Grade::Easy));
+
+        let none = import(
+            "fixture",
+            include_str!("../fixtures/basic.txt"),
+            ROOT_SECONDS,
+            None,
+        );
+        write_grade(&none, "abc123XYZ0", 0);
+        let mut review = Review::new();
+        assert!(review.load(&none, "fixture"));
+        assert_open_prompt(&mut review, NOW, "hablar");
+        assert_eq!(review.last_grade(), None);
+
+        let choice = import(
+            "fixture",
+            include_str!("../fixtures/choice.txt"),
+            ROOT_SECONDS,
+            None,
+        );
+        write_grade(&choice, "gradeGuid01", 4);
+        let mut review = Review::new();
+        assert!(review.load(&choice, "fixture"));
+        assert_choice_prompt(&mut review, NOW);
+        assert_eq!(review.last_grade(), Some(Grade::Easy));
+
+        let _ = std::fs::remove_dir_all(easy);
+        let _ = std::fs::remove_dir_all(none);
+        let _ = std::fs::remove_dir_all(choice);
     }
 
     #[test]
@@ -2636,6 +2741,7 @@ due\told\tdueGuid00000001
                 stability_fast: 4.0,
                 due_unix: NOW,
                 opened_unix: 0,
+                grade: 0,
             },
         )
         .unwrap();
@@ -2752,6 +2858,7 @@ only\tback\tonlyGuid0001
                 stability_fast: 1.0,
                 due_unix: NOW - 10,
                 opened_unix: 0,
+                grade: 0,
             },
         )
         .unwrap();
@@ -3071,6 +3178,7 @@ two\tb\tguidTwo0001
             stability_fast: 1.0,
             due_unix: 0,
             opened_unix: 0,
+            grade: 0,
         };
         assert_eq!(due_of(&[row], &defers, "Words", "g", 0), Some(0));
     }
@@ -3141,6 +3249,24 @@ two\tb\tguidTwo0001
         rest[..end].parse().unwrap()
     }
 
+    fn write_grade(dir: &Path, guid: &str, grade: u8) {
+        let root = retention_popup::open_root(dir, "fixture").unwrap();
+        retention_popup::write_memory_row(
+            &root,
+            &retention_popup::MemoryRow {
+                guid: guid.into(),
+                ord: 0,
+                stability: 1.0,
+                difficulty: 1.0,
+                stability_fast: 1.0,
+                due_unix: NOW,
+                opened_unix: 0,
+                grade,
+            },
+        )
+        .unwrap();
+    }
+
     fn remember(dir: &Path, id: &str, guid: &str, ord: i64) {
         let root = retention_popup::open_root(dir, id).unwrap();
         retention_popup::write_memory_row(
@@ -3153,6 +3279,7 @@ two\tb\tguidTwo0001
                 stability_fast: 1.0,
                 due_unix: 1,
                 opened_unix: 0,
+                grade: 0,
             },
         )
         .unwrap();

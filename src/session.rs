@@ -177,6 +177,11 @@ impl Card {
         self.opened_unix = opened;
         self
     }
+
+    pub fn with_grade(mut self, grade: Option<Grade>) -> Self {
+        self.last_grade = grade;
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
