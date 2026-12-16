@@ -65,23 +65,33 @@ pub enum Error {
     Full,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    pub id: String,
+    pub decks: Vec<String>,
+}
+
 pub struct Catalog {
     data_dir: PathBuf,
     roots: Vec<String>,
     open: Option<String>,
     decks: Vec<DeckRow>,
     notes: Vec<NoteLine>,
+    branches: Vec<Branch>,
 }
 
 impl Catalog {
     pub fn load(data_dir: &Path) -> Self {
-        Self {
+        let mut catalog = Self {
             data_dir: data_dir.to_path_buf(),
             roots: list_roots(data_dir),
             open: None,
             decks: Vec::new(),
             notes: Vec::new(),
-        }
+            branches: Vec::new(),
+        };
+        catalog.reload_branches();
+        catalog
     }
 
     pub fn open_id(&self) -> Option<&str> {
@@ -100,6 +110,10 @@ impl Catalog {
         &self.notes
     }
 
+    pub fn branches(&self) -> &[Branch] {
+        &self.branches
+    }
+
     pub fn create_root(&mut self) -> Result<String, Error> {
         let id = fresh_root_id(&self.roots);
         retention_popup::open_root(&self.data_dir, &id).map_err(|_| Error::Failed)?;
@@ -116,6 +130,7 @@ impl Catalog {
         self.open = Some(id.to_string());
         self.decks = decks;
         self.refresh_notes();
+        self.reload_branches();
         Ok(())
     }
 
@@ -129,6 +144,7 @@ impl Catalog {
         });
         self.write_decks(&decks)?;
         self.decks = decks;
+        self.reload_branches();
         Ok(name)
     }
 
@@ -294,6 +310,7 @@ impl Catalog {
         self.decks = read_decks(&self.data_dir.join("roots").join(id))
             .map_err(|_| "The deck list could not be read.".to_string())?;
         self.refresh_notes();
+        self.reload_branches();
         Ok(())
     }
 
@@ -309,6 +326,7 @@ impl Catalog {
         if self.open.as_deref() == Some(from) {
             self.open = Some(to);
         }
+        self.reload_branches();
         Ok(())
     }
 
@@ -321,6 +339,7 @@ impl Catalog {
             self.decks.clear();
             self.notes.clear();
         }
+        self.reload_branches();
         Ok(())
     }
 
@@ -376,6 +395,7 @@ impl Catalog {
         self.write_decks(&decks)?;
         self.decks = decks;
         self.refresh_notes();
+        self.reload_branches();
         Ok(())
     }
 
@@ -397,7 +417,25 @@ impl Catalog {
         self.write_decks(&decks)?;
         self.decks = decks;
         self.refresh_notes();
+        self.reload_branches();
         Ok(())
+    }
+
+    fn reload_branches(&mut self) {
+        let open = self.open.clone();
+        let roots = self.root_ids().to_vec();
+        let mut branches = Vec::with_capacity(roots.len());
+        for id in roots {
+            let decks = if open.as_deref() == Some(id.as_str()) {
+                self.decks.iter().map(|deck| deck.name.clone()).collect()
+            } else {
+                read_decks(&self.data_dir.join("roots").join(&id))
+                    .map(|rows| rows.into_iter().map(|row| row.name).collect())
+                    .unwrap_or_default()
+            };
+            branches.push(Branch { id, decks });
+        }
+        self.branches = branches;
     }
 
     fn refresh_notes(&mut self) {
@@ -813,6 +851,35 @@ mod tests {
                 row("Deck", false, 540, 1080, 45),
             ]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn branches_list_each_library_and_its_decks() {
+        let dir = temp_dir();
+        let mut catalog = Catalog::load(&dir);
+        assert_eq!(catalog.create_root().unwrap(), "r1");
+        assert_eq!(catalog.create_deck().unwrap(), "Deck");
+        assert_eq!(catalog.create_root().unwrap(), "r2");
+        assert_eq!(catalog.create_deck().unwrap(), "Deck");
+        let expected = [
+            Branch {
+                id: "r1".into(),
+                decks: vec!["Deck".into()],
+            },
+            Branch {
+                id: "r2".into(),
+                decks: vec!["Deck".into()],
+            },
+        ];
+        assert_eq!(catalog.branches(), &expected);
+        assert_eq!(Catalog::load(&dir).branches(), &expected);
+        assert_eq!(catalog.open_id(), Some("r2"));
+        catalog.delete_deck("Deck").unwrap();
+        assert_eq!(catalog.branches()[0].id, "r1");
+        assert_eq!(catalog.branches()[0].decks, vec!["Deck".to_string()]);
+        assert_eq!(catalog.branches()[1].id, "r2");
+        assert!(catalog.branches()[1].decks.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
