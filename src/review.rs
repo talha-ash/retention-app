@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, params};
 
@@ -247,7 +248,10 @@ impl Review {
         };
         if fresh {
             let mate = self.session.as_ref().is_some_and(|loaded| {
-                loaded.fresh.iter().any(|item| item.face.guid == face.guid && item.face.ord != face.ord)
+                loaded
+                    .fresh
+                    .iter()
+                    .any(|item| item.face.guid == face.guid && item.face.ord != face.ord)
             });
             if face.ord == 0 && mate {
                 self.pending_back = Some(face.guid.clone());
@@ -286,7 +290,11 @@ impl Review {
 
     fn roll_day(&mut self, now: i64, offset: i64) {
         let day = civil_day(now, offset);
-        if self.today_day.as_ref().is_some_and(|stored| stored.as_str() > day.as_str()) {
+        if self
+            .today_day
+            .as_ref()
+            .is_some_and(|stored| stored.as_str() > day.as_str())
+        {
             self.today_bad = true;
             self.today_counts.clear();
             self.today_day = None;
@@ -428,13 +436,35 @@ impl Review {
         self.open.as_ref().map(view_card)
     }
 
+    pub fn grade_waits(&self) -> Option<[String; 4]> {
+        let open = self.open.as_ref()?;
+        if !matches!(open.body, OpenBody::Answer { .. }) {
+            return None;
+        }
+        let loaded = self.study()?;
+        let stored = loaded
+            .rows
+            .iter()
+            .find(|row| row.guid == open.guid && row.ord == open.ord);
+        let previous = stored.map(memory_state);
+        let opened = stored.map(|row| row.opened_unix).unwrap_or(0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        let elapsed = retention_popup::elapsed_days(opened, now);
+        let grades = [Grade::Again, Grade::Hard, Grade::Good, Grade::Easy];
+        let mut waits = [String::new(), String::new(), String::new(), String::new()];
+        for (slot, grade) in waits.iter_mut().zip(grades) {
+            let secs = retention_popup::wait_secs(previous.as_ref(), elapsed, grade)?;
+            *slot = format_wait(secs);
+        }
+        Some(waits)
+    }
+
     pub fn last_grade(&self) -> Option<Grade> {
         let open = self.open.as_ref()?;
-        let loaded = if self.draining() && self.hold.root_id() != self.loaded_root.as_deref() {
-            self.hold_study.as_ref()
-        } else {
-            self.session.as_ref()
-        }?;
+        let loaded = self.study()?;
         let deck = session::DeckName::new(open.deck.clone())?;
         let guid = session::Guid::new(open.guid.clone())?;
         let ord = session::CardOrd::new(open.ord)?;
@@ -543,9 +573,10 @@ impl Review {
     pub fn resume(&mut self, now: i64) -> Act {
         let cards = self.resume_cards();
         let next = crate::pause::on_resume(&self.hold, now, &cards);
-        let Some(dir) = self.hold_dir().or_else(|| {
-            root_dir(self.data_dir.as_deref(), self.loaded_root.as_deref())
-        }) else {
+        let Some(dir) = self
+            .hold_dir()
+            .or_else(|| root_dir(self.data_dir.as_deref(), self.loaded_root.as_deref()))
+        else {
             return Act::idle();
         };
         if next.phase() == crate::pause::Phase::Running {
@@ -834,9 +865,10 @@ impl Review {
             let Some(ord) = session::CardOrd::new(item.ord) else {
                 continue;
             };
-            let _ = loaded
-                .session
-                .set_due_unix(&deck, &guid, ord, session::Unix::new(item.due_unix));
+            let _ =
+                loaded
+                    .session
+                    .set_due_unix(&deck, &guid, ord, session::Unix::new(item.due_unix));
         }
     }
 
@@ -907,6 +939,14 @@ impl Review {
         Save::Done
     }
 
+    fn study(&self) -> Option<&Loaded> {
+        if self.draining() && self.hold.root_id() != self.loaded_root.as_deref() {
+            self.hold_study.as_ref()
+        } else {
+            self.session.as_ref()
+        }
+    }
+
     fn study_mut(&mut self) -> Option<&mut Loaded> {
         if self.draining() && self.hold.root_id() != self.loaded_root.as_deref() {
             self.hold_study.as_mut()
@@ -942,9 +982,7 @@ impl Review {
             .iter()
             .filter_map(|name| session::DeckName::new(name.clone()))
             .collect();
-        study
-            .session
-            .arm_gaps(&decks, session::Unix::new(now));
+        study.session.arm_gaps(&decks, session::Unix::new(now));
     }
 
     fn write_hold_shown(&mut self) -> bool {
@@ -1052,12 +1090,14 @@ impl Loaded {
         now: i64,
         move_gap: bool,
     ) -> Save {
-        let previous = self
+        let stored = self
             .rows
             .iter()
-            .find(|row| row.guid == guid_name && row.ord == ord_value)
-            .map(memory_state);
-        let Ok(scheduled) = retention_popup::schedule(previous, 0, grade, now) else {
+            .find(|row| row.guid == guid_name && row.ord == ord_value);
+        let previous = stored.map(memory_state);
+        let opened = stored.map(|row| row.opened_unix).unwrap_or(0);
+        let elapsed = retention_popup::elapsed_days(opened, now);
+        let Ok(scheduled) = retention_popup::schedule(previous, elapsed, grade, now) else {
             return Save::Held;
         };
         let Some(deck) = session::DeckName::new(deck_name.to_string()) else {
@@ -1146,6 +1186,19 @@ fn view_card(open: &OpenCard) -> Card {
     }
 }
 
+fn format_wait(secs: i64) -> String {
+    if secs < 3_600 {
+        let minutes = (secs as f64 / 60.0).round().max(1.0) as i64;
+        format!("{minutes}m")
+    } else if secs < 86_400 {
+        let hours = (secs as f64 / 3_600.0).round().max(1.0) as i64;
+        format!("{hours}h")
+    } else {
+        let days = (secs as f64 / 86_400.0).round().max(1.0) as i64;
+        format!("{days}d")
+    }
+}
+
 fn memory_state(row: &retention_popup::MemoryRow) -> fsrs::MemoryState {
     fsrs::MemoryState {
         stability: row.stability,
@@ -1165,11 +1218,7 @@ fn upsert_row(rows: &mut Vec<retention_popup::MemoryRow>, row: retention_popup::
     }
 }
 
-fn load_state(
-    data_dir: &Path,
-    root_id: &str,
-    defers: &[crate::pause::Defer],
-) -> Option<Loaded> {
+fn load_state(data_dir: &Path, root_id: &str, defers: &[crate::pause::Defer]) -> Option<Loaded> {
     let root = retention_popup::open_root(data_dir, root_id).ok()?;
     let dir = data_dir.join("roots").join(root_id);
     let notes = retention_popup::load_library_notes(&root).ok()?;
@@ -1573,9 +1622,10 @@ impl Review {
             let next = if has_unseen {
                 self.fresh_show(loaded, &clock, now, offset)
             } else {
-                loaded.session.loop_show(&clock.name, now, offset).map(|show| {
-                    (show.guid, show.ord, show.at.get())
-                })
+                loaded
+                    .session
+                    .loop_show(&clock.name, now, offset)
+                    .map(|show| (show.guid, show.ord, show.at.get()))
             };
             let Some((guid, ord, at)) = next else {
                 continue;
@@ -1592,7 +1642,11 @@ impl Review {
                 in_secs: at.saturating_sub(now).max(0),
             });
         }
-        items.sort_by(|left, right| left.in_secs.cmp(&right.in_secs).then(left.deck.cmp(&right.deck)));
+        items.sort_by(|left, right| {
+            left.in_secs
+                .cmp(&right.in_secs)
+                .then(left.deck.cmp(&right.deck))
+        });
         items.truncate(4);
         items
     }
@@ -1604,7 +1658,10 @@ impl Review {
         now: i64,
         offset: i64,
     ) -> Option<(String, i64, i64)> {
-        let item = loaded.fresh.iter().find(|item| item.face.deck == clock.name)?;
+        let item = loaded
+            .fresh
+            .iter()
+            .find(|item| item.face.deck == clock.name)?;
         if clock.gap_secs <= 0 {
             return None;
         }
@@ -1752,9 +1809,10 @@ fn pick_fresh(
         places >= needed
     };
     if let Some(guid) = pending {
-        if let Some(item) = fresh.iter().find(|item| {
-            item.face.guid == *guid && item.face.ord == 1 && mate_ready(item)
-        }) {
+        if let Some(item) = fresh
+            .iter()
+            .find(|item| item.face.guid == *guid && item.face.ord == 1 && mate_ready(item))
+        {
             return Some(item.face.clone());
         }
     }
@@ -1765,9 +1823,9 @@ fn pick_fresh(
             index += 1;
             continue;
         }
-        let has_mate = fresh.iter().any(|other| {
-            other.face.guid == item.face.guid && other.face.ord != item.face.ord
-        });
+        let has_mate = fresh
+            .iter()
+            .any(|other| other.face.guid == item.face.guid && other.face.ord != item.face.ord);
         if item.face.ord == 0 && has_mate {
             if !ready(item, 2) {
                 let guid = item.face.guid.clone();
@@ -1819,7 +1877,10 @@ fn read_new_today(path: &Path) -> (Option<String>, Vec<(String, u32)>, bool) {
             return (None, Vec::new(), true);
         };
         let Ok(rows) = stmt.query_map(params![text], |row| {
-            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?))
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+            ))
         }) else {
             return (None, Vec::new(), true);
         };
@@ -1846,9 +1907,10 @@ fn day_text(day: &str) -> bool {
     bytes.len() == 10
         && bytes[4] == b'-'
         && bytes[7] == b'-'
-        && bytes.iter().enumerate().all(|(index, byte)| {
-            index == 4 || index == 7 || byte.is_ascii_digit()
-        })
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
 }
 
 fn write_new_today(dir: &Path, day: &str, counts: &[(String, u32)]) -> std::io::Result<()> {
@@ -1860,10 +1922,7 @@ fn write_new_today(dir: &Path, day: &str, counts: &[(String, u32)]) -> std::io::
     let tmp = dir.join("new_today.json.tmp");
     std::fs::write(
         &tmp,
-        format!(
-            "{{\"day\":{},\"decks\":[{decks}]}}\n",
-            json_string(day)
-        ),
+        format!("{{\"day\":{},\"decks\":[{decks}]}}\n", json_string(day)),
     )?;
     std::fs::rename(&tmp, dir.join("new_today.json"))
 }
@@ -2026,11 +2085,7 @@ ahora\tnow\talphaGuid0001
         );
         let root = retention_popup::open_root(&dir, "fixture").unwrap();
         retention_popup::import_text(&root, notes).unwrap();
-        std::fs::write(
-            dir.join("roots/fixture/decks.json"),
-            decks,
-        )
-        .unwrap();
+        std::fs::write(dir.join("roots/fixture/decks.json"), decks).unwrap();
         retention_popup::write_memory_row(
             &root,
             &retention_popup::MemoryRow {
@@ -2083,7 +2138,8 @@ ahora\tnow\talphaGuid0001
 
     #[test]
     fn tray_counts_down_to_the_deck_window() {
-        let decks = r#"[{"name":"Spanish::Verbs","schedule":{"on":true,"start":100,"end":200,"gap":2}}]"#;
+        let decks =
+            r#"[{"name":"Spanish::Verbs","schedule":{"on":true,"start":100,"end":200,"gap":2}}]"#;
         let dir = import(
             "fixture",
             include_str!("../fixtures/basic.txt"),
@@ -2256,9 +2312,7 @@ seen\told\tseenGuid0000001
         let day = civil_day(at, 0);
         std::fs::write(
             dir.join("roots/fixture/new_today.json"),
-            format!(
-                r#"{{"day":"{day}","decks":[{{"name":"English Phrases","count":100}}]}}"#
-            ),
+            format!(r#"{{"day":"{day}","decks":[{{"name":"English Phrases","count":100}}]}}"#),
         )
         .unwrap();
         let mut review = Review::new();
@@ -2424,6 +2478,84 @@ The {{c1::capital::city}} is {{c2::Paris}}.\tclozeGuid01
     }
 
     #[test]
+    fn an_answer_shows_the_first_review_waits() {
+        let dir = import(
+            "fixture",
+            include_str!("../fixtures/basic.txt"),
+            ROOT_SECONDS,
+            None,
+        );
+        let mut review = Review::new();
+        assert!(review.load(&dir, "fixture"));
+        assert_eq!(review.grade_waits(), None);
+        assert_open_prompt(&mut review, NOW, "hablar");
+        assert_eq!(review.grade_waits(), None);
+        assert!(matches!(review.reveal(), Some(Card::Answer { .. })));
+        assert_eq!(
+            review.grade_waits(),
+            Some([
+                "10m".to_string(),
+                "6h".to_string(),
+                "1d".to_string(),
+                "4d".to_string(),
+            ])
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_card_opened_one_day_ago_stores_the_elapsed_good_due() {
+        let dir = import(
+            "fixture",
+            include_str!("../fixtures/basic.txt"),
+            ROOT_SECONDS,
+            None,
+        );
+        let opened = NOW - 86_400;
+        let mut review = Review::new();
+        assert!(review.load(&dir, "fixture"));
+        assert_open_prompt(&mut review, opened, "hablar");
+        assert_eq!(review.grade(Grade::Good, opened), Save::Done);
+
+        let root = retention_popup::open_root(&dir, "fixture").unwrap();
+        let before = retention_popup::memory_rows(&root).unwrap();
+        let previous = super::memory_state(&before[0]);
+        assert_eq!(before[0].opened_unix, opened);
+
+        let mut review = Review::new();
+        assert!(review.load(&dir, "fixture"));
+        assert_open_prompt(&mut review, NOW, "hablar");
+        assert_eq!(review.grade(Grade::Good, NOW), Save::Done);
+        let rows = retention_popup::memory_rows(&root).unwrap();
+        let elapsed = retention_popup::elapsed_days(opened, NOW);
+        let scheduled =
+            retention_popup::schedule(Some(previous), elapsed, Grade::Good, NOW).unwrap();
+        assert_eq!(rows[0].due_unix, scheduled.due_unix);
+        let states = fsrs::FSRS::default()
+            .next_states_with_elapsed_days(Some(previous), 0.90, elapsed)
+            .unwrap();
+        let fsrs_wait = (states.good.interval as f64 * 86400.0).round().max(1.0) as i64;
+        if fsrs_wait != 86_400 {
+            assert_ne!(rows[0].due_unix, NOW + 86_400);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wait_labels_round_to_minutes_hours_or_days() {
+        assert_eq!(super::format_wait(1), "1m");
+        assert_eq!(super::format_wait(30), "1m");
+        assert_eq!(super::format_wait(90), "2m");
+        assert_eq!(super::format_wait(600), "10m");
+        assert_eq!(super::format_wait(3_599), "60m");
+        assert_eq!(super::format_wait(3_600), "1h");
+        assert_eq!(super::format_wait(21_600), "6h");
+        assert_eq!(super::format_wait(86_399), "24h");
+        assert_eq!(super::format_wait(86_400), "1d");
+        assert_eq!(super::format_wait(345_600), "4d");
+    }
+
+    #[test]
     fn grade_again_persists_the_scheduled_memory_row() {
         let dir = import(
             "fixture",
@@ -2434,7 +2566,7 @@ The {{c1::capital::city}} is {{c2::Paris}}.\tclozeGuid01
         let mut review = Review::new();
         assert!(review.load(&dir, "fixture"));
         assert_open_prompt(&mut review, NOW, "hablar");
-        let scheduled = retention_popup::schedule(None, 0, Grade::Again, NOW).unwrap();
+        let scheduled = retention_popup::schedule(None, 0.0, Grade::Again, NOW).unwrap();
         assert_eq!(review.grade(Grade::Again, NOW), Save::Done);
         let root = retention_popup::open_root(&dir, "fixture").unwrap();
         let rows = retention_popup::memory_rows(&root).unwrap();
@@ -2594,7 +2726,7 @@ The {{c1::capital::city}} is {{c2::Paris}}.\tclozeGuid01
         let shown_path = dir.join("roots/fixture/shown.json");
         std::fs::create_dir(&shown_path).unwrap();
         assert_eq!(review.grade(Grade::Again, NOW), Save::MemoryOnly);
-        let scheduled = retention_popup::schedule(None, 0, Grade::Again, NOW).unwrap();
+        let scheduled = retention_popup::schedule(None, 0.0, Grade::Again, NOW).unwrap();
         let root = retention_popup::open_root(&dir, "fixture").unwrap();
         let rows = retention_popup::memory_rows(&root).unwrap();
         assert_eq!(rows.len(), 1);
@@ -2768,9 +2900,7 @@ front\tback\trevGuid0001
             "fixture",
             notes,
             r#"{"start":540,"end":541,"gap":45}"#,
-            Some(
-                r#"[{"name":"Words","schedule":{"on":true,"start":540,"end":541,"gap":45}}]"#,
-            ),
+            Some(r#"[{"name":"Words","schedule":{"on":true,"start":540,"end":541,"gap":45}}]"#),
         );
         let root = retention_popup::open_root(&dir, "fixture").unwrap();
         retention_popup::import_text(
@@ -2875,7 +3005,7 @@ only\tback\tonlyGuid0001
                 ord: 0,
                 captured_due: 1,
                 new_due: 9,
-                }],
+            }],
         );
         assert!(mismatch.is_ok());
         let rows = retention_popup::memory_rows(&root).unwrap();
@@ -2959,7 +3089,12 @@ front\tback\trevGuid0001
 
     #[test]
     fn continue_finishes_the_sitting() {
-        let dir = import("fixture", include_str!("../fixtures/choice.txt"), ROOT_SECONDS, None);
+        let dir = import(
+            "fixture",
+            include_str!("../fixtures/choice.txt"),
+            ROOT_SECONDS,
+            None,
+        );
         remember(&dir, "fixture", "gradeGuid01", 0);
         let mut review = Review::new();
         assert!(review.load(&dir, "fixture"));
@@ -3230,7 +3365,7 @@ two\tb\tguidTwo0001
     }
 
     fn assert_due(dir: &Path, guid: &str, grade: Grade, now: i64) {
-        let scheduled = retention_popup::schedule(None, 0, grade, now).unwrap();
+        let scheduled = retention_popup::schedule(None, 0.0, grade, now).unwrap();
         let root = retention_popup::open_root(dir, "fixture").unwrap();
         let rows = retention_popup::memory_rows(&root).unwrap();
         assert_eq!(rows.len(), 1);

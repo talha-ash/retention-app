@@ -1237,20 +1237,40 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .into(),
-            review::Card::Answer { prompt, answer } => column![
-                reading(&[prompt.as_str(), answer.as_str()]),
-                row![
-                    card_button("Again", Message::Grade(retention_popup::Grade::Again)),
-                    card_button("Hard", Message::Grade(retention_popup::Grade::Hard)),
-                    card_button("Good", Message::Grade(retention_popup::Grade::Good)),
-                    card_button("Easy", Message::Grade(retention_popup::Grade::Easy)),
+            review::Card::Answer { prompt, answer } => {
+                let waits = self.review.grade_waits();
+                let wait = |index: usize| waits.as_ref().map(|items| items[index].as_str());
+                column![
+                    reading(&[prompt.as_str(), answer.as_str()]),
+                    row![
+                        grade_button(
+                            "Again",
+                            wait(0),
+                            Message::Grade(retention_popup::Grade::Again),
+                        ),
+                        grade_button(
+                            "Hard",
+                            wait(1),
+                            Message::Grade(retention_popup::Grade::Hard),
+                        ),
+                        grade_button(
+                            "Good",
+                            wait(2),
+                            Message::Grade(retention_popup::Grade::Good),
+                        ),
+                        grade_button(
+                            "Easy",
+                            wait(3),
+                            Message::Grade(retention_popup::Grade::Easy),
+                        ),
+                    ]
+                    .spacing(8),
                 ]
-                .spacing(8),
-            ]
-            .spacing(12)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
+                .spacing(12)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+            }
             review::Card::Choice {
                 prompt,
                 choices,
@@ -1674,6 +1694,30 @@ fn quest_card(inner: Element<'_, Message>) -> Element<'_, Message> {
             },
             ..Default::default()
         })
+        .into()
+}
+
+fn grade_button(
+    name: &'static str,
+    wait: Option<&str>,
+    message: Message,
+) -> Element<'static, Message> {
+    let body: Element<'static, Message> = match wait {
+        Some(wait) => column![
+            text(name).size(16).color(FG),
+            text(wait.to_string()).size(16).color(FG),
+        ]
+        .spacing(2)
+        .align_x(iced::alignment::Horizontal::Center)
+        .width(Length::Fill)
+        .into(),
+        None => text(name).size(16).color(FG).into(),
+    };
+    button(body)
+        .on_press(message)
+        .width(Length::Fill)
+        .padding([8, 12])
+        .style(|_, status| control_style(false, status, 12.0))
         .into()
 }
 
