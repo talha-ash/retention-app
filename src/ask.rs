@@ -21,6 +21,12 @@ pub struct ListedCard {
     pub grade: Option<Grade>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Face {
+    Front,
+    Open,
+}
+
 #[derive(Debug)]
 pub enum Sitting {
     Closed,
@@ -33,6 +39,7 @@ pub enum Sitting {
     Asking {
         cards: Vec<ListedCard>,
         index: usize,
+        face: Face,
     },
     Search {
         query: String,
@@ -116,23 +123,43 @@ impl Sitting {
             _ => return Ok(()),
         };
         let cards = select(library, filter, &count, &from, &to)?;
-        *self = Self::Asking { cards, index: 0 };
+        *self = Self::Asking {
+            cards,
+            index: 0,
+            face: Face::Front,
+        };
         Ok(())
     }
 
-    /// Advances one card. The last step closes the sitting and returns true.
+    pub fn show_answer(&mut self) {
+        if let Self::Asking { face, .. } = self {
+            *face = Face::Open;
+        }
+    }
+
+    /// A front does not move. The last open card closes the sitting and returns true.
     pub fn advance(&mut self) -> bool {
         match self {
-            Self::Asking { cards, index } => {
-                if *index + 1 >= cards.len() {
+            Self::Asking { cards, index, face } => {
+                if *face == Face::Front {
+                    false
+                } else if *index + 1 >= cards.len() {
                     *self = Self::Closed;
                     true
                 } else {
                     *index += 1;
+                    *face = Face::Front;
                     false
                 }
             }
             _ => false,
+        }
+    }
+
+    pub fn current(&self) -> Option<(&ListedCard, Face)> {
+        match self {
+            Self::Asking { cards, index, face } => cards.get(*index).map(|card| (card, *face)),
+            _ => None,
         }
     }
 }
@@ -329,5 +356,78 @@ mod tests {
         assert!(shown.ends_with('…'));
         assert!(shown.chars().count() < long.chars().count());
         assert_eq!(fold_back(&long, true), BackFold::Open(long));
+    }
+
+    fn asked(prompt: &str, answer: &str) -> ListedCard {
+        ListedCard {
+            answer: answer.into(),
+            ..card(prompt, None)
+        }
+    }
+
+    fn started(cards: &[ListedCard]) -> Sitting {
+        let mut sitting = Sitting::ask_form();
+        sitting.start(cards).unwrap();
+        sitting
+    }
+
+    #[test]
+    fn start_shows_the_front_while_the_answer_stays_on_the_card() {
+        let sitting = started(&[asked("one", "alpha"), asked("two", "beta")]);
+        let (card, face) = sitting.current().unwrap();
+        assert_eq!(face, Face::Front);
+        assert_ne!(face, Face::Open);
+        assert_eq!(card.prompt, "one");
+        assert_eq!(card.answer, "alpha");
+    }
+
+    #[test]
+    fn show_answer_opens_the_face_and_keeps_the_index() {
+        let mut sitting = started(&[asked("one", "alpha"), asked("two", "beta")]);
+        sitting.show_answer();
+        assert!(matches!(
+            sitting,
+            Sitting::Asking {
+                index: 0,
+                face: Face::Open,
+                ..
+            }
+        ));
+        let (card, face) = sitting.current().unwrap();
+        assert_eq!(face, Face::Open);
+        assert_eq!(card.prompt, "one");
+        assert_eq!(card.answer, "alpha");
+    }
+
+    #[test]
+    fn advance_on_the_front_stays_on_that_card() {
+        let mut sitting = started(&[asked("one", "alpha"), asked("two", "beta")]);
+        assert!(!sitting.advance());
+        let (card, face) = sitting.current().unwrap();
+        assert_eq!(card.prompt, "one");
+        assert_eq!(card.answer, "alpha");
+        assert_eq!(face, Face::Front);
+    }
+
+    #[test]
+    fn advance_on_an_open_card_moves_to_the_next_front() {
+        let mut sitting = started(&[asked("one", "alpha"), asked("two", "beta")]);
+        sitting.show_answer();
+        assert!(!sitting.advance());
+        let (card, face) = sitting.current().unwrap();
+        assert_eq!(card.prompt, "two");
+        assert_eq!(card.answer, "beta");
+        assert_eq!(face, Face::Front);
+    }
+
+    #[test]
+    fn advance_on_the_last_open_card_closes_the_sitting() {
+        let mut sitting = started(&[asked("one", "alpha"), asked("two", "beta")]);
+        sitting.show_answer();
+        assert!(!sitting.advance());
+        sitting.show_answer();
+        assert!(sitting.advance());
+        assert!(matches!(sitting, Sitting::Closed));
+        assert!(sitting.current().is_none());
     }
 }

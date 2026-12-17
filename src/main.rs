@@ -175,6 +175,7 @@ struct App {
     closing_ask: Option<iced::window::Id>,
     tray: tray::TrayHandle,
     opened_at: Option<Instant>,
+    ask_at: Option<Instant>,
     shown_at: Instant,
     smoke_time: f32,
 }
@@ -256,6 +257,7 @@ enum Message {
     AskTo(String),
     AskFilter(ask::GradePick),
     AskStart,
+    AskShow,
     AskNext,
     AskClose,
     AskQuery(String),
@@ -300,6 +302,7 @@ impl App {
             closing_ask: None,
             tray,
             opened_at: None,
+            ask_at: None,
             shown_at: Instant::now(),
             smoke_time: 0.0,
         }
@@ -307,7 +310,9 @@ impl App {
 
     fn subscription(state: &Self) -> Subscription<Message> {
         let tick = iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick);
-        let glow = state.popup_id.is_some() || matches!(state.desk.phase(), desk::Phase::Shown(_));
+        let glow = state.popup_id.is_some()
+            || state.ask_id.is_some()
+            || matches!(state.desk.phase(), desk::Phase::Shown(_));
         let smoke =
             glow.then(|| iced::time::every(Duration::from_millis(32)).map(|_| Message::Glow));
         Subscription::batch(
@@ -556,6 +561,10 @@ impl App {
                     Task::none()
                 }
             },
+            Message::AskShow => {
+                self.sitting.show_answer();
+                Task::none()
+            }
             Message::AskNext => {
                 if self.sitting.advance() {
                     self.close_sitting()
@@ -727,7 +736,10 @@ impl App {
             return Task::none();
         }
         let (id, task) = Message::layershell_open(NewLayerShellSettings {
-            size: Some((480, 560)),
+            size: Some((
+                480 + (2.0 * smoke::PAD) as u32,
+                560 + (2.0 * smoke::PAD) as u32,
+            )),
             layer: Layer::Top,
             anchor: Anchor::Top | Anchor::Left,
             exclusive_zone: Some(0),
@@ -738,12 +750,14 @@ impl App {
             namespace: Some("retention-ask".into()),
         });
         self.ask_id = Some(id);
+        self.ask_at = Some(Instant::now());
         task
     }
 
     fn close_sitting(&mut self) -> Task<Message> {
         self.sitting = ask::Sitting::Closed;
         self.ask_error.clear();
+        self.ask_at = None;
         let Some(id) = self.ask_id.take() else {
             return Task::none();
         };
@@ -1426,11 +1440,25 @@ impl App {
         } else {
             self.ask_body()
         };
-        container(quest_card(body))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(12)
-            .into()
+        let time = self
+            .ask_at
+            .map(|opened| opened.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
+        let last_grade = self.sitting.current().and_then(|(card, _)| card.grade);
+        Stack::with_children([
+            Shader::new(smoke::Smoke::Halo { time, last_grade })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            container(quest_card(body))
+                .padding(smoke::PAD)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 
     fn ask_body(&self) -> Element<'_, Message> {
@@ -1442,7 +1470,7 @@ impl App {
                 to,
                 filter,
             } => self.ask_form(count, from, to, *filter),
-            ask::Sitting::Asking { cards, index } => asking_card(cards, *index),
+            ask::Sitting::Asking { cards, index, face } => asking_card(cards, *index, *face),
             ask::Sitting::Search { query, open } => self.search_list(query, open),
         }
     }
@@ -1656,11 +1684,25 @@ fn more_button(label: &'static str, key: String) -> Element<'static, Message> {
         .into()
 }
 
-fn asking_card(cards: &[ask::ListedCard], index: usize) -> Element<'_, Message> {
+fn asking_card(
+    cards: &[ask::ListedCard],
+    index: usize,
+    face: ask::Face,
+) -> Element<'_, Message> {
     let Some(card) = cards.get(index) else {
         return column![card_button("Close", Message::AskClose)]
             .spacing(12)
             .into();
+    };
+    let (lines, action) = match face {
+        ask::Face::Front => (
+            reading(&[card.prompt.as_str()]),
+            card_button("Show answer", Message::AskShow),
+        ),
+        ask::Face::Open => (
+            reading(&[card.prompt.as_str(), card.answer.as_str()]),
+            card_button("Next", Message::AskNext),
+        ),
     };
     column![
         row![
@@ -1672,8 +1714,8 @@ fn asking_card(cards: &[ask::ListedCard], index: usize) -> Element<'_, Message> 
         ]
         .align_y(iced::Alignment::Center)
         .width(Length::Fill),
-        reading(&[card.prompt.as_str(), card.answer.as_str()]),
-        card_button("Next", Message::AskNext),
+        lines,
+        action,
     ]
     .spacing(12)
     .width(Length::Fill)
