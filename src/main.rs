@@ -34,6 +34,22 @@ const MUTED: Color = Color::from_rgb8(0x93, 0x96, 0xa3);
 const ACCENT: Color = Color::from_rgb8(0x6e, 0x9e, 0xeb);
 const LINE: Color = Color::from_rgb8(0x3c, 0x3f, 0x4a);
 const ON_ACCENT: Color = Color::from_rgb8(0xf7, 0xf8, 0xfb);
+const QUIET: Color = Color::from_rgb8(0x2e, 0x30, 0x38);
+const KEEP_FILL: Color = Color::from_rgb8(0x24, 0x32, 0x4a);
+const DANGER: Color = Color::from_rgb8(0xc4, 0x3c, 0x44);
+const DANGER_HOVER: Color = Color::from_rgb8(0xd2, 0x4a, 0x52);
+const DANGER_HOT: Color = Color::from_rgb8(0xe6, 0x58, 0x5e);
+const DANGER_ON: Color = Color::from_rgb8(0xff, 0xf4, 0xf2);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Study,
+    Keep,
+    File,
+    Danger,
+    Nudge,
+}
+
 const TREE_ROW: f32 = 34.0;
 const TREE_SPINE: f32 = 8.0;
 const TREE_TRACK: f32 = 12.0;
@@ -764,7 +780,7 @@ impl App {
         }
         let body = column![
             scrollable(tree).width(Length::Fill).height(Length::Fill),
-            wide("Quit", Message::Quit),
+            wide("Quit", Role::Danger, Message::Quit),
         ]
         .spacing(10)
         .width(Length::Fill)
@@ -841,23 +857,33 @@ impl App {
             let label = if deck.schedule.on { "On" } else { "Off" };
             decks = decks.push(
                 row![
-                    wide(deck.name.clone(), Message::EditDeck(deck.name.clone())),
-                    marked(label, deck.schedule.on, Message::Run(deck.name.clone()),),
+                    list_row(deck.name.clone(), Message::EditDeck(deck.name.clone())),
+                    marked(label, deck.schedule.on, Message::Run(deck.name.clone())),
                 ]
-                .spacing(8),
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
             );
         }
         column![
-            text_input("Name", self.editor.name())
-                .on_input(Message::NameChanged)
-                .padding(10)
-                .size(16)
-                .width(Length::Fill),
-            decks,
-            wide("Save", Message::SavePage),
-            self.delete_row(),
+            column![
+                text_input("Name", self.editor.name())
+                    .on_input(Message::NameChanged)
+                    .padding(10)
+                    .size(16)
+                    .width(Length::Fill),
+                decks,
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+            column![
+                heading("Keep"),
+                wide("Save", Role::Keep, Message::SavePage),
+                self.delete_row(),
+            ]
+            .spacing(12)
+            .width(Length::Fill),
         ]
-        .spacing(12)
+        .spacing(16)
         .width(Length::Fill)
         .into()
     }
@@ -867,34 +893,51 @@ impl App {
             editor::Place::Inside(editor::Focus::Deck(name)) => name.clone(),
             _ => String::new(),
         };
-        let mut body = column![
-            text_input("Name", self.editor.name())
-                .on_input(Message::NameChanged)
-                .padding(10)
-                .size(16)
-                .width(Length::Fill),
-            self.schedule_editor(),
-            wide("Study now", Message::Study),
-            wide("Import into this deck", Message::ImportDeck),
-        ]
-        .spacing(12)
-        .width(Length::Fill);
-        if let Some(draft) = self.editor.draft() {
-            body = body.push(self.import_draft(draft));
-        }
         let cards = if self.editor.cards_open() {
             "Hide cards"
         } else {
             "Show cards"
         };
-        body = body
-            .push(wide("Save", Message::SavePage))
-            .push(self.delete_row())
-            .push(wide(cards, Message::ToggleCards));
-        if self.editor.cards_open() {
-            body = body.push(self.note_list(Some(name.as_str())));
+        let mut cards_group = column![
+            heading("Cards"),
+            wide("Import into this deck", Role::File, Message::ImportDeck),
+        ]
+        .spacing(12)
+        .width(Length::Fill);
+        if let Some(draft) = self.editor.draft() {
+            cards_group = cards_group.push(self.import_draft(draft));
         }
-        body.into()
+        cards_group = cards_group.push(wide(cards, Role::File, Message::ToggleCards));
+        if self.editor.cards_open() {
+            cards_group = cards_group.push(self.note_list(Some(name.as_str())));
+        }
+        column![
+            text_input("Name", self.editor.name())
+                .on_input(Message::NameChanged)
+                .padding(10)
+                .size(16)
+                .width(Length::Fill),
+            column![heading("Hours"), self.schedule_editor()]
+                .spacing(12)
+                .width(Length::Fill),
+            column![
+                heading("Study"),
+                wide("Study now", Role::Study, Message::Study),
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+            cards_group,
+            column![
+                heading("Keep"),
+                wide("Save", Role::Keep, Message::SavePage),
+                self.delete_row(),
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+        ]
+        .spacing(16)
+        .width(Length::Fill)
+        .into()
     }
 
     fn note_list(&self, deck: Option<&str>) -> Element<'_, Message> {
@@ -952,8 +995,8 @@ impl App {
         }
         let mut list = Column::new().spacing(8).width(Length::Fill);
         list = list.push(self.note_list(None));
-        list = list.push(wide("Study now", Message::Study));
-        list = list.push(wide("Export notes", Message::Export));
+        list = list.push(wide("Study now", Role::Study, Message::Study));
+        list = list.push(wide("Export notes", Role::File, Message::Export));
         list.into()
     }
 
@@ -1011,14 +1054,15 @@ impl App {
                     }
                 }
                 if plan.can_confirm {
-                    body = body.push(wide("Confirm", Message::ConfirmImport));
+                    body = body.push(wide("Confirm", Role::Keep, Message::ConfirmImport));
                 }
             }
             Err(reason) => {
                 body = body.push(text(reason).size(14).color(ACCENT));
             }
         }
-        body.push(wide("Cancel", Message::CancelImport)).into()
+        body.push(wide("Cancel", Role::File, Message::CancelImport))
+            .into()
     }
 
     fn sheet_form<'a>(
@@ -1159,7 +1203,7 @@ impl App {
             text("Hide this window. The tray icon brings it back.")
                 .size(14)
                 .color(MUTED),
-            wide("Run in background", Message::Background),
+            wide("Run in background", Role::File, Message::Background),
         ]
         .spacing(10)
         .into()
@@ -1214,13 +1258,14 @@ impl App {
         };
         if asking {
             row![
-                wide(confirm, Message::ConfirmDelete),
-                wide("Cancel", Message::CancelDelete),
+                role_button(confirm, Role::Danger, true, Message::ConfirmDelete),
+                wide("Cancel", Role::File, Message::CancelDelete),
             ]
             .spacing(8)
+            .align_y(iced::Alignment::Center)
             .into()
         } else {
-            wide(label, Message::AskDelete)
+            wide(label, Role::Danger, Message::AskDelete)
         }
     }
 
@@ -1389,21 +1434,180 @@ fn control_style(on: bool, status: button::Status, radius: f32) -> button::Style
     }
 }
 
-fn action(label: impl Into<String>, message: Message) -> Element<'static, Message> {
-    button(text(label.into()).size(14).color(FG))
-        .on_press(message)
-        .padding([8, 12])
-        .style(|_, status| control_style(false, status, 8.0))
-        .into()
+fn heading(label: &'static str) -> Element<'static, Message> {
+    text(label).size(12).color(MUTED).into()
 }
 
-fn wide(label: impl Into<String>, message: Message) -> Element<'static, Message> {
+fn list_row(label: impl Into<String>, message: Message) -> Element<'static, Message> {
     button(text(label.into()).size(14).color(FG))
         .on_press(message)
         .width(Length::Fill)
         .padding([8, 12])
-        .style(|_, status| control_style(false, status, 8.0))
+        .style(|_, status| button::Style {
+            background: quiet_hover(status),
+            text_color: FG,
+            border: Border {
+                radius: 8.0.into(),
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            ..button::Style::default()
+        })
         .into()
+}
+
+fn quiet_hover(status: button::Status) -> Option<Background> {
+    if status == button::Status::Hovered {
+        Some(Background::Color(QUIET))
+    } else {
+        None
+    }
+}
+
+fn role_mark(color: Color) -> Element<'static, Message> {
+    container(Space::new())
+        .width(Length::Fixed(8.0))
+        .height(Length::Fixed(8.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border {
+                color,
+                width: 0.0,
+                radius: 2.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn role_ink(role: Role, _filled: bool) -> Color {
+    match role {
+        Role::Study => ON_ACCENT,
+        Role::Danger => DANGER_ON,
+        Role::Keep | Role::File | Role::Nudge => FG,
+    }
+}
+
+fn mark_color(role: Role, _filled: bool) -> Color {
+    match role {
+        Role::Study => ON_ACCENT,
+        Role::Keep => ACCENT,
+        Role::File | Role::Nudge => LINE,
+        Role::Danger => DANGER_ON,
+    }
+}
+
+fn danger_style(filled: bool, status: button::Status) -> button::Style {
+    let color = if filled {
+        DANGER_HOT
+    } else if status == button::Status::Hovered {
+        DANGER_HOVER
+    } else {
+        DANGER
+    };
+    button::Style {
+        background: Some(Background::Color(color)),
+        text_color: DANGER_ON,
+        border: Border {
+            radius: 10.0.into(),
+            width: 0.0,
+            color: Color::TRANSPARENT,
+        },
+        ..button::Style::default()
+    }
+}
+
+fn role_style(role: Role, filled: bool, status: button::Status) -> button::Style {
+    match role {
+        Role::Study => button::Style {
+            background: Some(Background::Color(ACCENT)),
+            text_color: ON_ACCENT,
+            border: Border {
+                radius: 10.0.into(),
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            ..button::Style::default()
+        },
+        Role::Keep => button::Style {
+            background: Some(Background::Color(KEEP_FILL)),
+            text_color: FG,
+            border: Border {
+                radius: 10.0.into(),
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            ..button::Style::default()
+        },
+        Role::File => button::Style {
+            background: quiet_hover(status),
+            text_color: FG,
+            border: Border {
+                radius: 10.0.into(),
+                width: 1.0,
+                color: LINE,
+            },
+            ..button::Style::default()
+        },
+        Role::Danger => danger_style(filled, status),
+        Role::Nudge => button::Style {
+            background: quiet_hover(status),
+            text_color: FG,
+            border: Border {
+                radius: 8.0.into(),
+                width: 1.0,
+                color: LINE,
+            },
+            ..button::Style::default()
+        },
+    }
+}
+
+fn role_button(
+    label: impl Into<String>,
+    role: Role,
+    filled: bool,
+    message: Message,
+) -> Element<'static, Message> {
+    let label = label.into();
+    let ink = role_ink(role, filled);
+    let size = if role == Role::Nudge { 13.0 } else { 14.0 };
+    let pad: [u16; 2] = match role {
+        Role::Study => [12, 14],
+        Role::Nudge => [6, 10],
+        Role::Keep | Role::File | Role::Danger => [11, 14],
+    };
+    let content: Element<'static, Message> = if role == Role::Nudge {
+        text(label).size(size).color(ink).into()
+    } else {
+        row![
+            role_mark(mark_color(role, filled)),
+            text(label).size(size).color(ink).width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center)
+        .width(Length::Fill)
+        .into()
+    };
+    let width = if role == Role::Nudge {
+        Length::Shrink
+    } else {
+        Length::Fill
+    };
+    button(content)
+        .on_press(message)
+        .width(width)
+        .padding(pad)
+        .style(move |_, status| role_style(role, filled, status))
+        .into()
+}
+
+fn action(label: impl Into<String>, message: Message) -> Element<'static, Message> {
+    role_button(label, Role::Nudge, false, message)
+}
+
+fn wide(label: impl Into<String>, role: Role, message: Message) -> Element<'static, Message> {
+    role_button(label, role, false, message)
 }
 
 fn marked(label: impl Into<String>, on: bool, message: Message) -> Element<'static, Message> {
@@ -1411,7 +1615,31 @@ fn marked(label: impl Into<String>, on: bool, message: Message) -> Element<'stat
 }
 
 fn bar_item(label: impl Into<String>, on: bool, message: Message) -> Element<'static, Message> {
-    nav_button(label, on, message, Length::Shrink)
+    button(
+        text(label.into())
+            .size(14)
+            .color(if on { ON_ACCENT } else { FG }),
+    )
+    .on_press(message)
+    .width(Length::Shrink)
+    .padding([11, 14])
+    .style(move |_, status| {
+        if on {
+            button::Style {
+                background: Some(Background::Color(ACCENT)),
+                text_color: ON_ACCENT,
+                border: Border {
+                    radius: 10.0.into(),
+                    width: 1.0,
+                    color: ACCENT,
+                },
+                ..button::Style::default()
+            }
+        } else {
+            role_style(Role::File, false, status)
+        }
+    })
+    .into()
 }
 
 fn library_row(
@@ -1628,6 +1856,7 @@ fn tree_icon(label: &'static str, width: f32, message: Message) -> Element<'stat
         })
         .into()
 }
+
 
 fn nav_button(
     label: impl Into<String>,
