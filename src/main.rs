@@ -1,5 +1,6 @@
 //! Control card, and a due card in the corner you picked.
 
+mod ask;
 mod desk;
 mod editor;
 mod host;
@@ -168,6 +169,10 @@ struct App {
     desk: desk::Desk<iced::window::Id>,
     popup_id: Option<iced::window::Id>,
     closing_popup: Option<iced::window::Id>,
+    sitting: ask::Sitting,
+    ask_error: String,
+    ask_id: Option<iced::window::Id>,
+    closing_ask: Option<iced::window::Id>,
     tray: tray::TrayHandle,
     opened_at: Option<Instant>,
     shown_at: Instant,
@@ -246,6 +251,14 @@ enum Message {
     AskDelete,
     ConfirmDelete,
     CancelDelete,
+    AskCount(String),
+    AskFrom(String),
+    AskTo(String),
+    AskFilter(ask::GradePick),
+    AskStart,
+    AskNext,
+    AskClose,
+    AskQuery(String),
     Opened(iced::window::Id),
     CloseRequested(iced::window::Id),
     Boot,
@@ -280,6 +293,10 @@ impl App {
             desk: desk::Desk::absent(),
             popup_id: None,
             closing_popup: None,
+            sitting: ask::Sitting::Closed,
+            ask_error: String::new(),
+            ask_id: None,
+            closing_ask: None,
             tray,
             opened_at: None,
             shown_at: Instant::now(),
@@ -495,8 +512,59 @@ impl App {
                 let act = self.review.show_tomorrow(now);
                 self.sync_pause(act, now)
             }
+            Message::Tray(tray::TrayEvent::AskNow) => self.begin_sitting(ask::Sitting::ask_form()),
+            Message::Tray(tray::TrayEvent::Search) => self.begin_sitting(ask::Sitting::Search {
+                query: String::new(),
+            }),
+            Message::AskCount(value) => {
+                self.ask_error.clear();
+                self.sitting.set_count(value);
+                Task::none()
+            }
+            Message::AskFrom(value) => {
+                self.ask_error.clear();
+                self.sitting.set_from(value);
+                Task::none()
+            }
+            Message::AskTo(value) => {
+                self.ask_error.clear();
+                self.sitting.set_to(value);
+                Task::none()
+            }
+            Message::AskFilter(filter) => {
+                self.ask_error.clear();
+                self.sitting.set_filter(filter);
+                Task::none()
+            }
+            Message::AskQuery(value) => {
+                self.sitting.set_query(value);
+                Task::none()
+            }
+            Message::AskStart => match self.sitting.start(&self.review.snapshot()) {
+                Ok(()) => {
+                    self.ask_error.clear();
+                    Task::none()
+                }
+                Err(reason) => {
+                    self.ask_error = reason;
+                    Task::none()
+                }
+            },
+            Message::AskNext => {
+                if self.sitting.advance() {
+                    self.close_sitting()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::AskClose => self.close_sitting(),
             Message::CloseRequested(id) => {
-                if self.closing_popup == Some(id) {
+                if self.closing_ask == Some(id) {
+                    self.closing_ask = None;
+                    Task::none()
+                } else if self.ask_id == Some(id) {
+                    self.close_sitting()
+                } else if self.closing_popup == Some(id) {
                     self.closing_popup = None;
                     Task::none()
                 } else if self.popup_id == Some(id) {
@@ -587,6 +655,9 @@ impl App {
     }
 
     fn open_due(&mut self) -> Task<Message> {
+        if self.sitting.is_open() {
+            return Task::none();
+        }
         match self.review.tick(unix_now(), self.offset) {
             review::Tick::Wait => self.close_popup(),
             review::Tick::Open(_) | review::Tick::Hold(_) => self.ensure_popup(),
@@ -637,7 +708,47 @@ impl App {
         Task::done(Message::RemoveWindow(id))
     }
 
+    fn begin_sitting(&mut self, sitting: ask::Sitting) -> Task<Message> {
+        self.sitting = sitting;
+        self.ask_error.clear();
+        let close = self.close_popup();
+        let open = self.ensure_ask();
+        Task::batch([close, open])
+    }
+
+    fn ensure_ask(&mut self) -> Task<Message> {
+        if self.ask_id.is_some() {
+            return Task::none();
+        }
+        let (id, task) = Message::layershell_open(NewLayerShellSettings {
+            size: Some((480, 560)),
+            layer: Layer::Top,
+            anchor: Anchor::Top | Anchor::Left,
+            exclusive_zone: Some(0),
+            margin: Some((48, 24, 24, 24)),
+            keyboard_interactivity: KeyboardInteractivity::OnDemand,
+            output_option: OutputOption::Active,
+            events_transparent: false,
+            namespace: Some("retention-ask".into()),
+        });
+        self.ask_id = Some(id);
+        task
+    }
+
+    fn close_sitting(&mut self) -> Task<Message> {
+        self.sitting = ask::Sitting::Closed;
+        self.ask_error.clear();
+        let Some(id) = self.ask_id.take() else {
+            return Task::none();
+        };
+        self.closing_ask = Some(id);
+        Task::done(Message::RemoveWindow(id))
+    }
+
     fn view(&self, id: iced::window::Id) -> Element<'_, Message> {
+        if self.ask_id == Some(id) || self.closing_ask == Some(id) {
+            return self.ask_view();
+        }
         if pane_for(id, self.popup_id, self.closing_popup) == Pane::Card {
             if self.review.card().is_none() {
                 return Space::new().width(Length::Fill).height(Length::Fill).into();
@@ -669,7 +780,7 @@ impl App {
     }
 
     fn opened(&mut self, id: iced::window::Id) -> Task<Message> {
-        if self.popup_id == Some(id) {
+        if self.popup_id == Some(id) || self.ask_id == Some(id) {
             return Task::none();
         }
         let desk_window = match self.desk.phase() {
@@ -998,6 +1109,10 @@ impl App {
     }
 
     fn study_now(&mut self) -> Task<Message> {
+        if self.sitting.is_open() {
+            self.editor.set_status("Close the ask window first.");
+            return Task::none();
+        }
         if self.review.blocks_corner() {
             self.editor.set_status("Cards are paused.");
             return Task::none();
@@ -1299,6 +1414,137 @@ impl App {
         }
     }
 
+    fn ask_view(&self) -> Element<'_, Message> {
+        let body = if matches!(self.sitting, ask::Sitting::Closed) {
+            Column::new().into()
+        } else {
+            self.ask_body()
+        };
+        container(quest_card(body))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(12)
+            .into()
+    }
+
+    fn ask_body(&self) -> Element<'_, Message> {
+        match &self.sitting {
+            ask::Sitting::Closed => Column::new().into(),
+            ask::Sitting::AskForm {
+                count,
+                from,
+                to,
+                filter,
+            } => self.ask_form(count, from, to, *filter),
+            ask::Sitting::Asking { cards, index } => asking_card(cards, *index),
+            ask::Sitting::Search { query } => self.search_list(query),
+        }
+    }
+
+    fn ask_form<'a>(
+        &'a self,
+        count: &'a str,
+        from: &'a str,
+        to: &'a str,
+        filter: ask::GradePick,
+    ) -> Element<'a, Message> {
+        let found = ask::matched(&self.review.snapshot(), filter);
+        let mut body = column![
+            ask_header("Ask now"),
+            labeled_field("How many", count, Message::AskCount),
+            row![
+                labeled_field("From", from, Message::AskFrom),
+                labeled_field("To", to, Message::AskTo),
+            ]
+            .spacing(8),
+            row![
+                chip(
+                    "Any",
+                    filter == ask::GradePick::Any,
+                    Message::AskFilter(ask::GradePick::Any),
+                ),
+                chip(
+                    "Again",
+                    filter == ask::GradePick::Again,
+                    Message::AskFilter(ask::GradePick::Again),
+                ),
+                chip(
+                    "Hard",
+                    filter == ask::GradePick::Hard,
+                    Message::AskFilter(ask::GradePick::Hard),
+                ),
+            ]
+            .spacing(6),
+            row![
+                chip(
+                    "Good",
+                    filter == ask::GradePick::Good,
+                    Message::AskFilter(ask::GradePick::Good),
+                ),
+                chip(
+                    "Easy",
+                    filter == ask::GradePick::Easy,
+                    Message::AskFilter(ask::GradePick::Easy),
+                ),
+                chip(
+                    "New",
+                    filter == ask::GradePick::New,
+                    Message::AskFilter(ask::GradePick::New),
+                ),
+            ]
+            .spacing(6),
+            text(format!("{found} cards")).size(14).color(MUTED),
+        ]
+        .spacing(12)
+        .width(Length::Fill)
+        .height(Length::Fill);
+        if !self.ask_error.is_empty() {
+            body = body.push(text(self.ask_error.clone()).size(14).color(DANGER));
+        }
+        body.push(card_button("Start", Message::AskStart)).into()
+    }
+
+    fn search_list(&self, query: &str) -> Element<'_, Message> {
+        let library = self.review.snapshot();
+        let hits = ask::search(&library, query);
+        let mut rows = Column::new().spacing(14).width(Length::Fill);
+        for hit in hits {
+            rows = rows.push(
+                column![
+                    text(hit.deck.clone()).size(12).color(MUTED),
+                    text(hit.prompt.clone())
+                        .size(16)
+                        .color(FG)
+                        .width(Length::Fill)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    text(hit.answer.clone())
+                        .size(15)
+                        .color(FG)
+                        .width(Length::Fill)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            );
+        }
+        column![
+            ask_header("Search"),
+            text_input("Search cards", query)
+                .on_input(Message::AskQuery)
+                .padding(10)
+                .size(16)
+                .width(Length::Fill),
+            scrollable(rows)
+                .spacing(8)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .spacing(12)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
     fn study_card(&self) -> Element<'_, Message> {
         let Some(card) = self.review.card() else {
             return Column::new().into();
@@ -1373,6 +1619,68 @@ impl App {
             }
         }
     }
+}
+
+fn asking_card(cards: &[ask::ListedCard], index: usize) -> Element<'_, Message> {
+    let Some(card) = cards.get(index) else {
+        return column![card_button("Close", Message::AskClose)]
+            .spacing(12)
+            .into();
+    };
+    column![
+        row![
+            text(format!("{} of {}", index + 1, cards.len()))
+                .size(14)
+                .color(MUTED),
+            Space::new().width(Length::Fill),
+            close_button(),
+        ]
+        .align_y(iced::Alignment::Center)
+        .width(Length::Fill),
+        reading(&[card.prompt.as_str(), card.answer.as_str()]),
+        card_button("Next", Message::AskNext),
+    ]
+    .spacing(12)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn ask_header(title: &'static str) -> Element<'static, Message> {
+    row![
+        text(title).size(20).color(FG),
+        Space::new().width(Length::Fill),
+        close_button(),
+    ]
+    .align_y(iced::Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+fn close_button() -> Element<'static, Message> {
+    button(text("Close").size(14).color(FG))
+        .on_press(Message::AskClose)
+        .padding([6, 10])
+        .style(|_, status| control_style(false, status, 8.0))
+        .into()
+}
+
+fn labeled_field<'a>(
+    label: &'static str,
+    value: &'a str,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    column![
+        text(label).size(12).color(MUTED),
+        text_input(label, value)
+            .on_input(on_input)
+            .padding(10)
+            .size(16)
+            .width(Length::Fill),
+    ]
+    .spacing(4)
+    .width(Length::Fill)
+    .into()
 }
 
 fn reading(parts: &[&str]) -> Element<'static, Message> {

@@ -426,6 +426,26 @@ impl Review {
         loaded.session.last_grade(&deck, &guid, ord)
     }
 
+    /// Every loaded face, ignoring due time, window, and gap.
+    pub fn snapshot(&self) -> Vec<crate::ask::ListedCard> {
+        let mut ranked = Vec::new();
+        if let Some(loaded) = &self.session {
+            collect_faces(&mut ranked, loaded);
+        }
+        for loaded in &self.side {
+            collect_faces(&mut ranked, loaded);
+        }
+        ranked.sort_by(|left, right| {
+            (&left.card.root, &left.card.deck, &left.guid, left.ord).cmp(&(
+                &right.card.root,
+                &right.card.deck,
+                &right.guid,
+                right.ord,
+            ))
+        });
+        ranked.into_iter().map(|item| item.card).collect()
+    }
+
     pub fn blocks_corner(&self) -> bool {
         self.hold.blocks_corner()
     }
@@ -1501,6 +1521,52 @@ fn opened_of(rows: &[retention_popup::MemoryRow], guid: &str, ord: i64) -> i64 {
         .find(|row| row.guid == guid && row.ord == ord)
         .map(|row| row.opened_unix)
         .unwrap_or(0)
+}
+
+struct RankedFace {
+    guid: String,
+    ord: i64,
+    card: crate::ask::ListedCard,
+}
+
+fn collect_faces(out: &mut Vec<RankedFace>, loaded: &Loaded) {
+    for face in &loaded.faces {
+        let (prompt, answer) = prompt_answer(&face.body);
+        out.push(RankedFace {
+            guid: face.guid.clone(),
+            ord: face.ord,
+            card: crate::ask::ListedCard {
+                root: loaded.id.clone(),
+                deck: face.deck.clone(),
+                prompt,
+                answer,
+                grade: grade_of(&loaded.rows, &face.guid, face.ord),
+            },
+        });
+    }
+}
+
+fn prompt_answer(body: &FaceBody) -> (String, String) {
+    match body {
+        FaceBody::Sides { prompt, answer } => (prompt.clone(), answer.clone()),
+        FaceBody::Choice {
+            prompt,
+            choices,
+            correct,
+        } => {
+            let answer = correct
+                .iter()
+                .filter_map(|id| {
+                    choices
+                        .iter()
+                        .find(|(choice_id, _)| choice_id == id)
+                        .map(|(_, label)| label.as_str())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            (prompt.clone(), answer)
+        }
+    }
 }
 
 fn grade_of(rows: &[retention_popup::MemoryRow], guid: &str, ord: i64) -> Option<Grade> {
