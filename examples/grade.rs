@@ -24,7 +24,7 @@ fn main() -> ExitCode {
         ("Good", Grade::Good),
         ("Easy", Grade::Easy),
     ] {
-        match schedule(None, 0, grade, now_unix) {
+        match schedule(None, 0.0, grade, now_unix) {
             Ok(scheduled) => println!("{name} {}", scheduled.due_unix),
             Err(err) => {
                 eprintln!("{err}");
@@ -39,7 +39,7 @@ fn repeat(count: u32) -> ExitCode {
     let started = Instant::now();
     let mut last = 0;
     for _ in 0..count {
-        match schedule(None, 0, Grade::Good, 1_700_000_000) {
+        match schedule(None, 0.0, Grade::Good, 1_700_000_000) {
             Ok(scheduled) => last = scheduled.due_unix,
             Err(err) => {
                 eprintln!("{err}");

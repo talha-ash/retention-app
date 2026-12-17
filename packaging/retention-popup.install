@@ -1,0 +1,13 @@
+post_install() {
+  systemctl --global enable retention-popup.service
+  echo "Retention starts at the next login. Start it in this session with: systemctl --user start retention-popup"
+}
+
+post_upgrade() {
+  systemctl --global enable retention-popup.service
+  echo "Restart Retention to run this version: systemctl --user restart retention-popup"
+}
+
+pre_remove() {
+  systemctl --global disable retention-popup.service
+}

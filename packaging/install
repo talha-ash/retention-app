@@ -1,0 +1,167 @@
+#!/bin/bash
+# Install or replace Retention from this unpacked release archive.
+# Notes in $XDG_DATA_HOME/retention, or ~/.local/share/retention, are left in place.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+for file in retention-popup retention-controls.desktop retention-popup.svg retention-popup.service; do
+  if [[ ! -f "$here/$file" ]]; then
+    echo "Missing $file next to install. Unpack the release archive and run ./install from inside it." >&2
+    exit 1
+  fi
+done
+
+# Files this installer owns. The notes directory is not one of them.
+owned=(
+  /usr/bin/retention-popup
+  /usr/share/applications/retention-controls.desktop
+  /usr/share/icons/hicolor/scalable/apps/retention-popup.svg
+  /usr/lib/systemd/user/retention-popup.service
+)
+
+updating=0
+for path in "${owned[@]}"; do
+  if [[ -e "$path" ]]; then
+    updating=1
+    break
+  fi
+done
+
+pid_file="${XDG_RUNTIME_DIR:-/tmp}/retention-popup.pid"
+
+app_pids() {
+  local pid exe
+  if [[ -f "$pid_file" ]]; then
+    pid=$(tr -dc '0-9' < "$pid_file" || true)
+    if [[ -n "$pid" && -d "/proc/$pid" ]]; then
+      printf '%s\n' "$pid"
+    fi
+  fi
+  shopt -s nullglob
+  for dir in /proc/[0-9]*; do
+    pid=${dir#/proc/}
+    exe=$(readlink "$dir/exe" 2>/dev/null || true)
+    exe=${exe%" (deleted)"}
+    if [[ "$exe" == */retention-popup ]]; then
+      printf '%s\n' "$pid"
+    fi
+  done
+}
+
+live_pids() {
+  app_pids | awk 'NF && !seen[$0]++'
+}
+
+app_is_running() {
+  if systemctl --user is-active --quiet retention-popup.service; then
+    return 0
+  fi
+  [[ -n "$(live_pids)" ]]
+}
+
+close_app() {
+  local pid still n
+  if systemctl --user is-active --quiet retention-popup.service; then
+    systemctl --user stop retention-popup.service || true
+  fi
+  still=$(live_pids)
+  if [[ -z "$still" ]]; then
+    return 0
+  fi
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    kill -TERM "$pid" 2>/dev/null || true
+  done <<< "$still"
+  for n in 1 2 3 4 5 6 7 8 9 10; do
+    still=$(live_pids)
+    if [[ -z "$still" ]]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    kill -KILL "$pid" 2>/dev/null || true
+  done <<< "$still"
+  for n in 1 2 3 4 5; do
+    if [[ -z "$(live_pids)" ]]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+}
+
+if [[ "$updating" -eq 1 ]]; then
+  verb=Updating
+else
+  verb=Installing
+fi
+
+total=7
+closing=0
+if app_is_running; then
+  closing=1
+  total=$((total + 1))
+fi
+disabling=0
+if [[ -f /usr/lib/systemd/user/retention-popup.service ]]; then
+  disabling=1
+  total=$((total + 1))
+fi
+if [[ "$updating" -eq 1 ]]; then
+  total=$((total + 1))
+fi
+caching=0
+if command -v gtk-update-icon-cache >/dev/null; then
+  caching=1
+  total=$((total + 1))
+fi
+
+step=0
+advance() {
+  step=$((step + 1))
+  width=24
+  filled=$((step * width / total))
+  rest=$((width - filled))
+  hashes=$(printf '%*s' "$filled" '' | tr ' ' '#')
+  dashes=$(printf '%*s' "$rest" '' | tr ' ' '-')
+  printf '[%s%s] %s. %s\n' "$hashes" "$dashes" "$verb" "$1"
+}
+
+if [[ "$closing" -eq 1 ]]; then
+  advance "Close the running app"
+  close_app
+fi
+if [[ "$disabling" -eq 1 ]]; then
+  advance "Turn off the old start entry"
+  sudo systemctl --global disable retention-popup.service
+fi
+if [[ "$updating" -eq 1 ]]; then
+  advance "Remove the old copy"
+  sudo rm -f "${owned[@]}"
+fi
+
+advance "Copy the program"
+sudo install -Dm755 "$here/retention-popup" /usr/bin/retention-popup
+advance "Copy the desktop entry"
+sudo install -Dm644 "$here/retention-controls.desktop" /usr/share/applications/retention-controls.desktop
+advance "Copy the icon"
+sudo install -Dm644 "$here/retention-popup.svg" /usr/share/icons/hicolor/scalable/apps/retention-popup.svg
+advance "Copy the service"
+sudo install -Dm644 "$here/retention-popup.service" /usr/lib/systemd/user/retention-popup.service
+advance "Start it at login"
+sudo systemctl --global enable retention-popup.service
+if [[ "$caching" -eq 1 ]]; then
+  advance "Refresh the icon"
+  sudo gtk-update-icon-cache -f /usr/share/icons/hicolor >/dev/null
+fi
+
+advance "Reload services"
+systemctl --user daemon-reload
+advance "Start Retention"
+systemctl --user start retention-popup.service
+if [[ "$updating" -eq 1 ]]; then
+  echo "Updated Retention and started it. Your notes were left in place."
+else
+  echo "Installed Retention and started it."
+fi

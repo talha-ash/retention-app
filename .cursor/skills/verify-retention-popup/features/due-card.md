@@ -24,7 +24,7 @@ Preconditions:
 - Doctor reports `controls 1`. The corner card may already be open.
 
 - **Launch.** Run `.cursor/skills/verify-retention-popup/bin/verify-popup launch`. Do not press Show card.
-- **Front.** The `retention-card` OCR contains the fixture front. The inner crop is 96 pixels in from the surface edge.
+- **Front.** The `retention-card` OCR contains the fixture front. The inner crop is 128 pixels in from the surface edge.
 - **Reveal.** Press `Show answer`. Run `.cursor/skills/verify-retention-popup/bin/verify-popup click --surface card --text "Show answer"`.
 - **Grade.** Press `Again`. Run `.cursor/skills/verify-retention-popup/bin/verify-popup click --surface card --text "Again"`.
 - **Gone.** Run `.cursor/skills/verify-retention-popup/bin/verify-popup wait --surface card --timeout 3 --absent`. It succeeds.

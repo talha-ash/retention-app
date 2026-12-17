@@ -233,7 +233,7 @@ def click_text(kind, phrase):
     box = phrase_box(words, phrase)
     origin = (0, 0)
     if box is None:
-        inset = 96
+        inset = 128
         from PIL import Image
 
         image = Image.open(png).convert("RGB")
@@ -244,7 +244,7 @@ def click_text(kind, phrase):
             box = phrase_box(_tsv_words(inner_path, inset, inset, 1, 11), phrase)
     if box is None:
         raise SystemExit(
-            f"{phrase!r} not found on {kind}. OCR was: {ocr_text(png, inset=96)!r}"
+            f"{phrase!r} not found on {kind}. OCR was: {ocr_text(png, inset=128)!r}"
         )
     box = (box[0] + origin[0], box[1] + origin[1])
     img_w, img_h = png_size(png)

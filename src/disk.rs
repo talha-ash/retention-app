@@ -9,6 +9,7 @@ use zip::write::SimpleFileOptions;
 use crate::format::FormatError;
 use crate::merge::{ApplyReport, Library, apply_apkg, apply_text};
 use crate::model::{Choice, ChoiceId, Note, NoteBody};
+use crate::schedule::{DeckRecord, DeckSchedule, InheritedHours, hours_from_root};
 
 const ROOT_JSON: &str = r#"{"start":540,"end":1080,"gap":45}"#;
 
@@ -20,6 +21,8 @@ CREATE TABLE memory (
   difficulty REAL NOT NULL,
   stability_fast REAL NOT NULL,
   due_unix INTEGER NOT NULL,
+  opened_unix INTEGER NOT NULL DEFAULT 0,
+  grade INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (guid, ord)
 );
 ";
@@ -93,6 +96,8 @@ pub struct MemoryRow {
     pub difficulty: f32,
     pub stability_fast: f32,
     pub due_unix: i64,
+    pub opened_unix: i64,
+    pub grade: u8,
 }
 
 pub fn open_root(data_dir: &Path, root_id: &str) -> Result<Root, DiskError> {
@@ -224,7 +229,7 @@ fn commit(
     let mut library = load_library(&root.dir)?;
     let report = apply(&mut library).map_err(DiskError::Format)?;
     let decks = merged_decks(&root.dir, library.notes())?;
-    publish_library(root, library.notes(), &render_decks(&decks))?;
+    publish_library(root, library.notes(), &crate::schedule::render_decks(&decks))?;
     Ok(report)
 }
 
@@ -279,10 +284,11 @@ fn activate_temps(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn merged_decks(dir: &Path, notes: &[Note]) -> Result<Vec<DeckFile>, DiskError> {
+fn merged_decks(dir: &Path, notes: &[Note]) -> Result<Vec<DeckRecord>, DiskError> {
     let path = dir.join("decks.json");
     let mut decks = if path.is_file() {
-        parse_decks(&fs::read_to_string(&path).map_err(DiskError::Io)?)?
+        let text = fs::read_to_string(&path).map_err(DiskError::Io)?;
+        crate::schedule::parse_decks(&text, inherited_hours(dir)).map_err(DiskError::Json)?
     } else {
         Vec::new()
     };
@@ -293,12 +299,19 @@ fn merged_decks(dir: &Path, notes: &[Note]) -> Result<Vec<DeckFile>, DiskError> 
         if decks.iter().any(|deck| deck.name == name) {
             continue;
         }
-        decks.push(DeckFile {
+        decks.push(DeckRecord {
             name,
-            delivery: StoredDelivery::Inherit,
+            schedule: DeckSchedule::stopped(),
         });
     }
     Ok(decks)
+}
+
+fn inherited_hours(dir: &Path) -> InheritedHours {
+    match fs::read_to_string(dir.join("root.json")) {
+        Ok(text) => hours_from_root(&text),
+        Err(_) => InheritedHours::stock(),
+    }
 }
 
 fn load_library(dir: &Path) -> Result<Library, DiskError> {
@@ -524,12 +537,14 @@ fn read_memory(dir: &Path) -> Result<Vec<MemoryRow>, DiskError> {
         rusqlite::MAIN_DB,
         Cursor::new(bytes.as_slice()),
         bytes.len(),
-        true,
+        false,
     )
     .map_err(DiskError::Sqlite)?;
+    ensure_opened_column(&conn)?;
+    ensure_grade_column(&conn)?;
     let mut stmt = conn
         .prepare(
-            "SELECT guid, ord, stability, difficulty, stability_fast, due_unix
+            "SELECT guid, ord, stability, difficulty, stability_fast, due_unix, opened_unix, grade
              FROM memory ORDER BY guid, ord",
         )
         .map_err(DiskError::Sqlite)?;
@@ -542,11 +557,53 @@ fn read_memory(dir: &Path) -> Result<Vec<MemoryRow>, DiskError> {
                 difficulty: row.get(3)?,
                 stability_fast: row.get(4)?,
                 due_unix: row.get(5)?,
+                opened_unix: row.get(6)?,
+                grade: row.get(7)?,
             })
         })
         .map_err(DiskError::Sqlite)?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(DiskError::Sqlite)
+}
+
+fn ensure_opened_column(conn: &Connection) -> Result<(), DiskError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(memory)")
+        .map_err(DiskError::Sqlite)?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(DiskError::Sqlite)?;
+    for name in names {
+        if name.map_err(DiskError::Sqlite)? == "opened_unix" {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        "ALTER TABLE memory ADD COLUMN opened_unix INTEGER NOT NULL DEFAULT 0",
+        [],
+    )
+    .map_err(DiskError::Sqlite)?;
+    Ok(())
+}
+
+fn ensure_grade_column(conn: &Connection) -> Result<(), DiskError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(memory)")
+        .map_err(DiskError::Sqlite)?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(DiskError::Sqlite)?;
+    for name in names {
+        if name.map_err(DiskError::Sqlite)? == "grade" {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        "ALTER TABLE memory ADD COLUMN grade INTEGER NOT NULL DEFAULT 0",
+        [],
+    )
+    .map_err(DiskError::Sqlite)?;
+    Ok(())
 }
 
 fn memory_sqlite(rows: &[MemoryRow]) -> Result<Vec<u8>, DiskError> {
@@ -555,15 +612,17 @@ fn memory_sqlite(rows: &[MemoryRow]) -> Result<Vec<u8>, DiskError> {
         .map_err(DiskError::Sqlite)?;
     for row in rows {
         conn.execute(
-            "INSERT INTO memory (guid, ord, stability, difficulty, stability_fast, due_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO memory (guid, ord, stability, difficulty, stability_fast, due_unix, opened_unix, grade)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 row.guid,
                 row.ord,
                 row.stability,
                 row.difficulty,
                 row.stability_fast,
-                row.due_unix
+                row.due_unix,
+                row.opened_unix,
+                row.grade
             ],
         )
         .map_err(DiskError::Sqlite)?;
@@ -572,79 +631,6 @@ fn memory_sqlite(rows: &[MemoryRow]) -> Result<Vec<u8>, DiskError> {
         .serialize(rusqlite::MAIN_DB)
         .map_err(DiskError::Sqlite)?;
     Ok(data.to_vec())
-}
-
-struct DeckFile {
-    name: String,
-    delivery: StoredDelivery,
-}
-
-enum StoredDelivery {
-    Inherit,
-    Override { start: i64, end: i64, gap: i64 },
-}
-
-fn parse_decks(text: &str) -> Result<Vec<DeckFile>, DiskError> {
-    let conn = Connection::open_in_memory().map_err(DiskError::Sqlite)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT
-                json_extract(value, '$.name'),
-                json_type(value, '$.delivery'),
-                json_extract(value, '$.delivery'),
-                json_extract(value, '$.delivery.start'),
-                json_extract(value, '$.delivery.end'),
-                json_extract(value, '$.delivery.gap')
-             FROM json_each(?1)",
-        )
-        .map_err(DiskError::Sqlite)?;
-    let rows = stmt
-        .query_map(params![text], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            ))
-        })
-        .map_err(DiskError::Sqlite)?;
-    let mut decks = Vec::new();
-    for row in rows {
-        let (name, kind, raw, start, end, gap) = row.map_err(DiskError::Sqlite)?;
-        let Some(name) = name.filter(|name| !name.is_empty()) else {
-            return Err(DiskError::Json("missing deck name".to_string()));
-        };
-        let delivery = match (kind.as_deref(), raw.as_deref(), start, end, gap) {
-            (Some("text"), Some("inherit"), _, _, _) => StoredDelivery::Inherit,
-            (Some("object"), _, Some(start), Some(end), Some(gap)) => {
-                StoredDelivery::Override { start, end, gap }
-            }
-            _ => return Err(DiskError::Json("bad deck delivery".to_string())),
-        };
-        decks.push(DeckFile { name, delivery });
-    }
-    Ok(decks)
-}
-
-fn render_decks(decks: &[DeckFile]) -> String {
-    let parts: Vec<String> = decks
-        .iter()
-        .map(|deck| {
-            let delivery = match deck.delivery {
-                StoredDelivery::Inherit => r#""inherit""#.to_string(),
-                StoredDelivery::Override { start, end, gap } => {
-                    format!(r#"{{"start":{start},"end":{end},"gap":{gap}}}"#)
-                }
-            };
-            format!(
-                r#"{{"name":"{}","delivery":{delivery}}}"#,
-                json_escape(&deck.name)
-            )
-        })
-        .collect();
-    format!("[{}]", parts.join(","))
 }
 
 fn json_escape(value: &str) -> String {
@@ -907,6 +893,8 @@ a\tback\taaaaaaaaaaaaaaaa
                 difficulty: 1.0,
                 stability_fast: 1.0,
                 due_unix: 99,
+                opened_unix: 0,
+                grade: 0,
             },
         )
         .unwrap();
@@ -919,6 +907,7 @@ a\tback\taaaaaaaaaaaaaaaa
         assert_eq!(rows[0].difficulty, 1.0);
         assert_eq!(rows[0].stability_fast, 1.0);
         assert_eq!(rows[0].due_unix, 99);
+        assert_eq!(rows[0].opened_unix, 0);
 
         fs::write(root.dir.join("collection.anki21.tmp"), b"garbage").unwrap();
         super::import_text(&root, text).unwrap();
@@ -956,6 +945,75 @@ hablar\tto speak\tabc123XYZ0
         }
         assert!(!root.dir.join("collection.anki21").exists());
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_old_memory_file_reads_opened_unix_as_zero() {
+        let dir = temp_dir();
+        let root = super::open_root(&dir, "basic").unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memory (
+              guid TEXT NOT NULL,
+              ord INTEGER NOT NULL,
+              stability REAL NOT NULL,
+              difficulty REAL NOT NULL,
+              stability_fast REAL NOT NULL,
+              due_unix INTEGER NOT NULL,
+              PRIMARY KEY (guid, ord)
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memory (guid, ord, stability, difficulty, stability_fast, due_unix)
+             VALUES ('abc123XYZ0', 0, 1.0, 2.0, 1.0, 99)",
+            [],
+        )
+        .unwrap();
+        let data = conn.serialize(rusqlite::MAIN_DB).unwrap();
+        fs::write(root.dir.join("memory.sqlite"), data.to_vec()).unwrap();
+        let rows = super::memory_rows(&root).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].guid, "abc123XYZ0");
+        assert_eq!(rows[0].due_unix, 99);
+        assert_eq!(rows[0].opened_unix, 0);
+        assert_eq!(rows[0].grade, 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_old_memory_file_reads_grade_as_zero() {
+        let dir = temp_dir();
+        let root = super::open_root(&dir, "basic").unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memory (
+              guid TEXT NOT NULL,
+              ord INTEGER NOT NULL,
+              stability REAL NOT NULL,
+              difficulty REAL NOT NULL,
+              stability_fast REAL NOT NULL,
+              due_unix INTEGER NOT NULL,
+              opened_unix INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY (guid, ord)
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memory (guid, ord, stability, difficulty, stability_fast, due_unix, opened_unix)
+             VALUES ('abc123XYZ0', 0, 1.0, 2.0, 1.0, 99, 42)",
+            [],
+        )
+        .unwrap();
+        let data = conn.serialize(rusqlite::MAIN_DB).unwrap();
+        fs::write(root.dir.join("memory.sqlite"), data.to_vec()).unwrap();
+        let rows = super::memory_rows(&root).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].guid, "abc123XYZ0");
+        assert_eq!(rows[0].due_unix, 99);
+        assert_eq!(rows[0].opened_unix, 42);
+        assert_eq!(rows[0].grade, 0);
         let _ = fs::remove_dir_all(dir);
     }
 

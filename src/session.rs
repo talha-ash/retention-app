@@ -80,6 +80,24 @@ impl Window {
     pub const fn end(self) -> i32 {
         self.end
     }
+
+    pub(crate) fn earliest_in_window(self, unix: i64, offset: i64) -> i64 {
+        let day = 86_400i64;
+        let local = unix.saturating_add(offset);
+        let sec = local.rem_euclid(day);
+        let start = i64::from(self.start) * 60;
+        let end = i64::from(self.end) * 60;
+        if (start..end).contains(&sec) {
+            return unix;
+        }
+        let day_start = local.saturating_sub(sec);
+        let target = if sec < start {
+            day_start.saturating_add(start)
+        } else {
+            day_start.saturating_add(day).saturating_add(start)
+        };
+        target.saturating_sub(offset)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -140,6 +158,7 @@ pub struct Card {
     guid: Guid,
     ord: CardOrd,
     due_unix: Unix,
+    opened_unix: Unix,
     last_grade: Option<Grade>,
 }
 
@@ -149,8 +168,19 @@ impl Card {
             guid,
             ord,
             due_unix,
+            opened_unix: Unix::new(0),
             last_grade: None,
         }
+    }
+
+    pub fn with_opened(mut self, opened: Unix) -> Self {
+        self.opened_unix = opened;
+        self
+    }
+
+    pub fn with_grade(mut self, grade: Option<Grade>) -> Self {
+        self.last_grade = grade;
+        self
     }
 }
 
@@ -190,6 +220,26 @@ fn distinct_cards(cards: &[Card]) -> bool {
             .iter()
             .all(|other| other.guid != card.guid || other.ord != card.ord)
     })
+}
+
+fn loop_card(deck: &Deck) -> Option<&Card> {
+    let mut best: Option<&Card> = None;
+    for card in &deck.cards {
+        if card.due_unix.get() == i64::MAX {
+            continue;
+        }
+        let take = match best {
+            None => true,
+            Some(other) => {
+                (&card.opened_unix, &card.guid, card.ord)
+                    < (&other.opened_unix, &other.guid, other.ord)
+            }
+        };
+        if take {
+            best = Some(card);
+        }
+    }
+    best
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,7 +302,42 @@ impl Session {
         })
     }
 
-    /// Puts `(guid, ord)` on the deck so the first grade can land. The due time is the scheduled one.
+    pub fn pick_loop(
+        &self,
+        now: Unix,
+        minute: Minute,
+        has_unseen: impl Fn(&str) -> bool,
+    ) -> Option<Picked> {
+        let mut best: Option<(&Deck, &Card)> = None;
+        for deck in &self.decks {
+            if has_unseen(deck.name.as_str()) {
+                continue;
+            }
+            if !deck.window.contains(minute) || now < deck.next_allowed {
+                continue;
+            }
+            let Some(card) = loop_card(deck) else {
+                continue;
+            };
+            let take = match best {
+                None => true,
+                Some((_, other)) => {
+                    (&card.opened_unix, &card.guid, card.ord)
+                        < (&other.opened_unix, &other.guid, other.ord)
+                }
+            };
+            if take {
+                best = Some((deck, card));
+            }
+        }
+        best.map(|(deck, card)| Picked {
+            deck: deck.name.clone(),
+            guid: card.guid.clone(),
+            ord: card.ord,
+            due_unix: card.due_unix,
+        })
+    }
+
     #[must_use]
     pub fn ensure_card(
         &mut self,
@@ -297,6 +382,7 @@ impl Session {
         };
         let card = &mut self.decks[index].cards[card_at];
         card.due_unix = review.due_unix;
+        card.opened_unix = review.now;
         card.last_grade = Some(review.grade);
         if move_gap {
             self.decks[index].next_allowed = next_allowed;
@@ -368,6 +454,31 @@ impl Session {
         self.card(deck, guid, ord).and_then(|card| card.last_grade)
     }
 
+    pub fn clocks(&self) -> Vec<DeckClock> {
+        self.decks
+            .iter()
+            .map(|deck| DeckClock {
+                name: deck.name.as_str().to_string(),
+                start: deck.window.start(),
+                end: deck.window.end(),
+                gap_secs: deck.gap.seconds(),
+                next_allowed: deck.next_allowed.get(),
+            })
+            .collect()
+    }
+
+    pub fn loop_show(&self, deck: &str, now: i64, offset: i64) -> Option<NextShow> {
+        let deck = self.decks.iter().find(|item| item.name.as_str() == deck)?;
+        let card = loop_card(deck)?;
+        let ready = now.max(deck.next_allowed.get());
+        let at = deck.window.earliest_in_window(ready, offset);
+        Some(NextShow {
+            guid: card.guid.as_str().to_string(),
+            ord: card.ord.get(),
+            at: Unix::new(at),
+        })
+    }
+
     #[allow(dead_code)]
     fn card(&self, deck: &DeckName, guid: &Guid, ord: CardOrd) -> Option<&Card> {
         self.decks
@@ -379,6 +490,22 @@ impl Session {
                     .find(|card| &card.guid == guid && card.ord == ord)
             })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeckClock {
+    pub name: String,
+    pub start: i32,
+    pub end: i32,
+    pub gap_secs: i64,
+    pub next_allowed: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextShow {
+    pub guid: String,
+    pub ord: i64,
+    pub at: Unix,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

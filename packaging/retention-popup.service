@@ -1,0 +1,24 @@
+[Unit]
+Description=Retention review popup
+# uwsm imports WAYLAND_DISPLAY before it reaches graphical-session.target.
+# After= orders the start. The condition skips an update over SSH, where the
+# user manager is up and the compositor is not. A start there would stay
+# active with no display, and the later login would not replace it.
+After=graphical-session.target
+PartOf=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+ConditionPathExists=/usr/bin/retention-popup
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/retention-popup
+# uwsm groups session-long processes here. The unit still stops with the
+# graphical session through PartOf= above.
+Slice=background-graphical.slice
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

@@ -34,6 +34,26 @@ const MUTED: Color = Color::from_rgb8(0x93, 0x96, 0xa3);
 const ACCENT: Color = Color::from_rgb8(0x6e, 0x9e, 0xeb);
 const LINE: Color = Color::from_rgb8(0x3c, 0x3f, 0x4a);
 const ON_ACCENT: Color = Color::from_rgb8(0xf7, 0xf8, 0xfb);
+const QUIET: Color = Color::from_rgb8(0x2e, 0x30, 0x38);
+const KEEP_FILL: Color = Color::from_rgb8(0x24, 0x32, 0x4a);
+const DANGER: Color = Color::from_rgb8(0xc4, 0x3c, 0x44);
+const DANGER_HOVER: Color = Color::from_rgb8(0xd2, 0x4a, 0x52);
+const DANGER_HOT: Color = Color::from_rgb8(0xe6, 0x58, 0x5e);
+const DANGER_ON: Color = Color::from_rgb8(0xff, 0xf4, 0xf2);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Study,
+    Keep,
+    File,
+    Danger,
+    Nudge,
+}
+
+const TREE_ROW: f32 = 34.0;
+const TREE_SPINE: f32 = 8.0;
+const TREE_TRACK: f32 = 12.0;
+const TREE_GUTTER: f32 = 28.0;
 
 fn boot_stream() -> impl iced::futures::Stream<Item = Message> + Send + 'static {
     iced::stream::channel(1, async |mut sender| {
@@ -45,14 +65,17 @@ fn boot_stream() -> impl iced::futures::Stream<Item = Message> + Send + 'static 
 fn listen(event: iced::Event, _: iced::event::Status, id: iced::window::Id) -> Option<Message> {
     match event {
         iced::Event::Window(iced::window::Event::Opened { .. }) => Some(Message::Opened(id)),
-        iced::Event::Window(iced::window::Event::CloseRequested) => {
+        iced::Event::Window(iced::window::Event::CloseRequested | iced::window::Event::Closed) => {
             Some(Message::CloseRequested(id))
         }
         _ => None,
     }
 }
 
-const POPUP_SIZE: (u32, u32) = (652, 552);
+const POPUP_SIZE: (u32, u32) = (
+    460 + (2.0 * smoke::PAD) as u32,
+    360 + (2.0 * smoke::PAD) as u32,
+);
 const MARGIN: i32 = 16;
 
 fn main() -> iced_layershell::Result {
@@ -146,6 +169,7 @@ struct App {
     popup_id: Option<iced::window::Id>,
     tray: tray::TrayHandle,
     opened_at: Option<Instant>,
+    shown_at: Instant,
     smoke_time: f32,
 }
 
@@ -170,19 +194,19 @@ enum Message {
     Grade(retention_popup::Grade),
     Quit,
     NewRoot,
-    NewDeck,
-    SetInherit,
-    OpenDraft,
+    ToggleBranch(String),
+    NewDeckIn(String),
+    OpenDeck(String, String),
+    Run(String),
     StartUp,
     StartDown,
     EndUp,
     EndDown,
     GapUp,
     GapDown,
-    Import,
     ImportDeck,
-    PlaceIn(String),
     Study,
+    ToggleCards,
     FilesPicked(Result<Vec<PathBuf>, String>),
     FormSeparator(usize, char),
     FormKind(usize, Option<retention_popup::NoteKind>),
@@ -193,8 +217,8 @@ enum Message {
     ConfirmImport,
     CancelImport,
     Export,
-    Libraries,
     Settings,
+    #[allow(dead_code)]
     Notes,
     NameChanged(String),
     SavePage,
@@ -226,10 +250,11 @@ impl App {
         if let Some(id) = &chosen {
             editor.open_saved(id);
         }
+        let offset = startup_offset();
         let tray = tray::TrayHandle::start();
-        tray.set_face(review.tray_face());
+        tray.set_face(review.tray_face(unix_now(), offset));
         Self {
-            offset: startup_offset(),
+            offset,
             review,
             data,
             editor,
@@ -237,16 +262,16 @@ impl App {
             popup_id: None,
             tray,
             opened_at: None,
+            shown_at: Instant::now(),
             smoke_time: 0.0,
         }
     }
 
     fn subscription(state: &Self) -> Subscription<Message> {
         let tick = iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick);
-        let smoke = state
-            .popup_id
-            .is_some()
-            .then(|| iced::time::every(Duration::from_millis(32)).map(|_| Message::Glow));
+        let glow = state.popup_id.is_some() || matches!(state.desk.phase(), desk::Phase::Shown(_));
+        let smoke =
+            glow.then(|| iced::time::every(Duration::from_millis(32)).map(|_| Message::Glow));
         Subscription::batch(
             std::iter::once(tick)
                 .chain(smoke)
@@ -263,12 +288,15 @@ impl App {
                 Task::none()
             }
             Message::Tick => {
-                if self.review.blocks_corner() {
+                let task = if self.review.blocks_corner() {
                     self.on_tick()
                 } else {
                     self.open_due()
-                }
-            },
+                };
+                self.tray
+                    .set_face(self.review.tray_face(unix_now(), self.offset));
+                task
+            }
             Message::ShowAnswer => {
                 let _ = self.review.reveal();
                 Task::none()
@@ -280,9 +308,7 @@ impl App {
             Message::Continue => self.commit_review(),
             Message::Grade(grade) => self.grade(grade),
             Message::Glow => {
-                if let Some(start) = self.opened_at {
-                    self.smoke_time = start.elapsed().as_secs_f32();
-                }
+                self.smoke_time = self.shown_at.elapsed().as_secs_f32();
                 Task::none()
             }
             Message::Quit => iced::exit(),
@@ -290,17 +316,21 @@ impl App {
                 let follow = self.editor.new_root();
                 self.follow(follow)
             }
-            Message::NewDeck => {
-                let follow = self.editor.new_deck();
+            Message::ToggleBranch(id) => {
+                self.editor.toggle_branch(&id);
+                Task::none()
+            }
+            Message::NewDeckIn(id) => {
+                let follow = self.editor.new_deck_in(&id);
                 self.follow(follow)
             }
-            Message::SetInherit => {
-                self.editor.show_inherit();
-                Task::none()
+            Message::OpenDeck(library, deck) => {
+                let follow = self.editor.open_deck(&library, &deck);
+                self.follow(follow)
             }
-            Message::OpenDraft => {
-                self.editor.show_override();
-                Task::none()
+            Message::Run(name) => {
+                let follow = self.editor.run_deck(&name);
+                self.follow(follow)
             }
             Message::StartUp => {
                 self.editor.nudge(editor::Step::Start, true);
@@ -326,10 +356,6 @@ impl App {
                 self.editor.nudge(editor::Step::Gap, false);
                 Task::none()
             }
-            Message::Import => {
-                self.editor.aim_import(None);
-                Task::perform(choose_files(), Message::FilesPicked)
-            }
             Message::ImportDeck => {
                 let deck = match self.editor.place() {
                     editor::Place::Inside(editor::Focus::Deck(name)) => Some(name.clone()),
@@ -338,11 +364,11 @@ impl App {
                 self.editor.aim_import(deck);
                 Task::perform(choose_files(), Message::FilesPicked)
             }
-            Message::PlaceIn(deck) => {
-                self.editor.place_in(deck);
+            Message::Study => self.study_now(),
+            Message::ToggleCards => {
+                self.editor.toggle_cards();
                 Task::none()
             }
-            Message::Study => self.study_now(),
             Message::FilesPicked(Ok(paths)) => {
                 self.editor.offer_files(paths);
                 Task::none()
@@ -378,16 +404,7 @@ impl App {
             }
             Message::ConfirmImport => {
                 let follow = self.editor.confirm_import();
-                let task = self.follow(follow);
-                if follow == editor::Follow::Reload {
-                    let today = self.shown_today();
-                    let had = self.editor.status().to_string();
-                    self.editor.set_status(format!(
-                        "{had}\n{} new cards can show today",
-                        today.can_show
-                    ));
-                }
-                task
+                self.follow(follow)
             }
             Message::CancelImport => {
                 self.editor.cancel_import();
@@ -396,10 +413,6 @@ impl App {
             Message::Export => {
                 let follow = self.editor.export();
                 self.follow(follow)
-            }
-            Message::Libraries => {
-                self.editor.libraries();
-                Task::none()
             }
             Message::Settings => {
                 self.editor.settings();
@@ -555,7 +568,8 @@ impl App {
     }
 
     fn sync_pause(&mut self, act: review::Act, now: i64) -> Task<Message> {
-        self.tray.set_face(self.review.tray_face());
+        self.tray
+            .set_face(self.review.tray_face(unix_now(), self.offset));
         if act.log {
             eprintln!("{}", self.review.pause_log(now));
         }
@@ -585,13 +599,11 @@ impl App {
         });
         self.popup_id = Some(id);
         self.opened_at = Some(Instant::now());
-        self.smoke_time = 0.0;
         task
     }
 
     fn close_popup(&mut self) -> Task<Message> {
         self.opened_at = None;
-        self.smoke_time = 0.0;
         match self.popup_id.take() {
             Some(id) => Task::done(Message::RemoveWindow(id)),
             None => Task::none(),
@@ -600,9 +612,14 @@ impl App {
 
     fn view(&self, id: iced::window::Id) -> Element<'_, Message> {
         if self.popup_id == Some(id) {
+            let time = self
+                .opened_at
+                .map(|opened| opened.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
             Stack::with_children([
-                Shader::new(smoke::Smoke {
-                    time: self.smoke_time,
+                Shader::new(smoke::Smoke::Halo {
+                    time,
+                    last_grade: self.review.last_grade(),
                 })
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -654,10 +671,7 @@ impl App {
         for effect in effects {
             match effect {
                 desk::DeskEffect::OpenWindow => {
-                    if matches!(
-                        before.phase(),
-                        desk::Phase::Absent | desk::Phase::Hidden
-                    ) {
+                    if matches!(before.phase(), desk::Phase::Absent | desk::Phase::Hidden) {
                         let (id, task) = Message::base_window_open(
                             iced_layershell::actions::IcedXdgWindowSettings {
                                 size: Some((960, 680)),
@@ -676,7 +690,6 @@ impl App {
                 desk::DeskEffect::RemoveShell(id) => {
                     tasks.push(Task::done(Message::RemoveWindow(id)));
                 }
-                desk::DeskEffect::Exit => tasks.push(iced::exit()),
                 desk::DeskEffect::Refuse => {
                     refused = true;
                     self.editor.set_status("Tray is not available");
@@ -702,27 +715,18 @@ impl App {
     }
 
     fn top_bar(&self) -> Element<'_, Message> {
-        let inside = matches!(self.editor.place(), editor::Place::Inside(_));
-        let open = self.editor.catalog().open_id().map(str::to_string);
-        let mut bar = Row::new()
+        let bar = Row::new()
             .spacing(8)
             .align_y(iced::Alignment::Center)
             .width(Length::Fill)
             .push(text("Retention").size(20).color(FG))
+            .push(Space::new().width(Length::Fill))
+            .push(bar_item("New library", false, Message::NewRoot))
             .push(bar_item(
-                "Libraries",
-                matches!(self.editor.place(), editor::Place::Libraries),
-                Message::Libraries,
+                "Settings",
+                matches!(self.editor.place(), editor::Place::Settings),
+                Message::Settings,
             ));
-        for id in self.editor.catalog().root_ids() {
-            let on = inside && open.as_deref() == Some(id.as_str());
-            bar = bar.push(bar_item(id.clone(), on, Message::EditRoot(id.clone())));
-        }
-        bar = bar.push(bar_item(
-            "Settings",
-            matches!(self.editor.place(), editor::Place::Settings),
-            Message::Settings,
-        ));
         mouse_area(
             container(bar)
                 .width(Length::Fill)
@@ -738,39 +742,53 @@ impl App {
     }
 
     fn rail(&self) -> Element<'_, Message> {
-        let open_here = matches!(self.editor.place(), editor::Place::Inside(_));
-        let notes = matches!(self.editor.place(), editor::Place::Inside(editor::Focus::Notes));
-        let deck_name = match self.editor.place() {
-            editor::Place::Inside(editor::Focus::Deck(name)) => Some(name.clone()),
-            _ => None,
-        };
-        let mut items = Column::new()
-            .spacing(10)
-            .height(Length::Fill)
-            .width(Length::Fill);
-        if open_here {
-            for deck in self.editor.catalog().decks() {
-                let on = deck_name.as_deref() == Some(deck.name.as_str());
-                items = items.push(marked(
-                    deck.name.clone(),
-                    on,
-                    Message::EditDeck(deck.name.clone()),
-                ));
+        let open_id = self.editor.catalog().open_id().map(str::to_string);
+        let place = self.editor.place().clone();
+        let mut tree = Column::new().spacing(6).width(Length::Fill);
+        for (lane, branch) in self.editor.catalog().branches().iter().enumerate() {
+            let expanded = self.editor.branch_open(&branch.id);
+            let library_on = open_id.as_deref() == Some(branch.id.as_str())
+                && matches!(place, editor::Place::Inside(editor::Focus::Library));
+            let mut group = Column::new().spacing(0).width(Length::Fill);
+            group = group.push(library_row(
+                &branch.id,
+                expanded,
+                expanded && !branch.decks.is_empty(),
+                library_on,
+                lane,
+                self.smoke_time,
+            ));
+            if expanded {
+                let count = branch.decks.len();
+                for (index, deck) in branch.decks.iter().enumerate() {
+                    let deck_on = open_id.as_deref() == Some(branch.id.as_str())
+                        && matches!(
+                            &place,
+                            editor::Place::Inside(editor::Focus::Deck(name)) if name == deck
+                        );
+                    group = group.push(deck_row(
+                        &branch.id,
+                        deck,
+                        deck_on,
+                        index + 1 == count,
+                        lane,
+                        self.smoke_time,
+                    ));
+                }
             }
-            items = items.push(marked("Notes", notes, Message::Notes));
-            items = items.push(wide("New deck", Message::NewDeck));
-        } else {
-            for id in self.editor.catalog().root_ids() {
-                items = items.push(marked(id.clone(), false, Message::EditRoot(id.clone())));
-            }
-            items = items.push(wide("New library", Message::NewRoot));
+            tree = tree.push(group);
         }
-        items = items.push(Space::new().height(Length::Fill));
-        items = items.push(wide("Quit", Message::Quit));
-        container(items)
-            .width(Length::Fixed(196.0))
+        let body = column![
+            scrollable(tree).width(Length::Fill).height(Length::Fill),
+            wide("Quit", Role::Danger, Message::Quit),
+        ]
+        .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill);
+        container(body)
+            .width(Length::Fixed(272.0))
             .height(Length::Fill)
-            .padding(18)
+            .padding(12)
             .style(|_| container::Style {
                 background: Some(Background::Color(SURFACE)),
                 text_color: Some(FG),
@@ -811,16 +829,14 @@ impl App {
 
     fn page_line(&self) -> &'static str {
         match self.editor.place() {
-            editor::Place::Libraries => "Each library has its own cards and schedule.",
+            editor::Place::Libraries => "Each library keeps its own cards.",
             editor::Place::Inside(editor::Focus::Library) => {
-                "Cards from this library appear between these times."
+                "Turn on up to four decks. Each deck keeps its own hours."
             }
             editor::Place::Inside(editor::Focus::Deck(_)) => {
                 "Study these notes now, or import a file into this deck."
             }
-            editor::Place::Inside(editor::Focus::Notes) => {
-                "Import files here, or open a deck and import into that deck."
-            }
+            editor::Place::Inside(editor::Focus::Notes) => "Cards in this library.",
             editor::Place::Settings => "Due cards open in this corner.",
         }
     }
@@ -836,17 +852,38 @@ impl App {
     }
 
     fn root_page(&self) -> Element<'_, Message> {
+        let mut decks = Column::new().spacing(8).width(Length::Fill);
+        for deck in self.editor.catalog().decks() {
+            let label = if deck.schedule.on { "On" } else { "Off" };
+            decks = decks.push(
+                row![
+                    list_row(deck.name.clone(), Message::EditDeck(deck.name.clone())),
+                    marked(label, deck.schedule.on, Message::Run(deck.name.clone())),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            );
+        }
         column![
-            text_input("Name", self.editor.name())
-                .on_input(Message::NameChanged)
-                .padding(10)
-                .size(16)
-                .width(Length::Fill),
-            self.schedule_editor(),
-            wide("Save", Message::SavePage),
-            self.delete_row(),
+            column![
+                text_input("Name", self.editor.name())
+                    .on_input(Message::NameChanged)
+                    .padding(10)
+                    .size(16)
+                    .width(Length::Fill),
+                decks,
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+            column![
+                heading("Keep"),
+                wide("Save", Role::Keep, Message::SavePage),
+                self.delete_row(),
+            ]
+            .spacing(12)
+            .width(Length::Fill),
         ]
-        .spacing(12)
+        .spacing(16)
         .width(Length::Fill)
         .into()
     }
@@ -856,37 +893,51 @@ impl App {
             editor::Place::Inside(editor::Focus::Deck(name)) => name.clone(),
             _ => String::new(),
         };
-        let mut body = column![
-            self.note_list(Some(name.as_str())),
-            wide("Study now", Message::Study),
-            wide("Import into this deck", Message::ImportDeck),
+        let cards = if self.editor.cards_open() {
+            "Hide cards"
+        } else {
+            "Show cards"
+        };
+        let mut cards_group = column![
+            heading("Cards"),
+            wide("Import into this deck", Role::File, Message::ImportDeck),
+        ]
+        .spacing(12)
+        .width(Length::Fill);
+        if let Some(draft) = self.editor.draft() {
+            cards_group = cards_group.push(self.import_draft(draft));
+        }
+        cards_group = cards_group.push(wide(cards, Role::File, Message::ToggleCards));
+        if self.editor.cards_open() {
+            cards_group = cards_group.push(self.note_list(Some(name.as_str())));
+        }
+        column![
             text_input("Name", self.editor.name())
                 .on_input(Message::NameChanged)
                 .padding(10)
                 .size(16)
                 .width(Length::Fill),
-            row![
-                marked(
-                    "Library schedule",
-                    !self.editor.hours().own(),
-                    Message::SetInherit,
-                ),
-                marked(
-                    "Its own schedule",
-                    self.editor.hours().own(),
-                    Message::OpenDraft,
-                ),
+            column![heading("Hours"), self.schedule_editor()]
+                .spacing(12)
+                .width(Length::Fill),
+            column![
+                heading("Study"),
+                wide("Study now", Role::Study, Message::Study),
             ]
-            .spacing(8),
+            .spacing(12)
+            .width(Length::Fill),
+            cards_group,
+            column![
+                heading("Keep"),
+                wide("Save", Role::Keep, Message::SavePage),
+                self.delete_row(),
+            ]
+            .spacing(12)
+            .width(Length::Fill),
         ]
-        .spacing(12)
-        .width(Length::Fill);
-        if self.editor.hours().own() {
-            body = body.push(self.schedule_editor());
-        }
-        body.push(wide("Save", Message::SavePage))
-            .push(self.delete_row())
-            .into()
+        .spacing(16)
+        .width(Length::Fill)
+        .into()
     }
 
     fn note_list(&self, deck: Option<&str>) -> Element<'_, Message> {
@@ -925,8 +976,12 @@ impl App {
             editor::Place::Inside(editor::Focus::Deck(name)) => Some(name.clone()),
             _ => None,
         };
-        if self.review.study_now(deck.as_deref(), unix_now(), self.offset) {
-            self.tray.set_face(self.review.tray_face());
+        if self
+            .review
+            .study_now(deck.as_deref(), unix_now(), self.offset)
+        {
+            self.tray
+                .set_face(self.review.tray_face(unix_now(), self.offset));
             self.ensure_popup()
         } else {
             self.editor.set_status("No card to study.");
@@ -938,57 +993,15 @@ impl App {
         if self.editor.catalog().open_id().is_none() {
             return text("Choose a library first.").size(14).color(MUTED).into();
         }
-        let today = self.shown_today();
         let mut list = Column::new().spacing(8).width(Length::Fill);
-        list = list.push(
-            text(format!(
-                "{} of {} new cards shown today",
-                today.count, today.ceiling
-            ))
-            .size(14)
-            .color(FG),
-        );
-        list = list.push(text(format!("{} waiting", today.waiting)).size(14).color(MUTED));
-        if today.unreadable {
-            list = list.push(text("New-card count could not be read.").size(14).color(ACCENT));
-        }
         list = list.push(self.note_list(None));
-        list = list.push(wide("Study now", Message::Study));
-        list = list.push(wide("Import", Message::Import));
-        list = list.push(wide("Export notes", Message::Export));
-        if let Some(draft) = self.editor.draft() {
-            list = list.push(self.import_draft(draft));
-        }
+        list = list.push(wide("Study now", Role::Study, Message::Study));
+        list = list.push(wide("Export notes", Role::File, Message::Export));
         list.into()
-    }
-
-    fn shown_today(&self) -> review::Today {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs() as i64)
-            .unwrap_or(0);
-        self.review.today(now, self.offset)
     }
 
     fn import_draft<'a>(&'a self, draft: &'a editor::ImportDraft) -> Element<'a, Message> {
         let mut body = Column::new().spacing(10).width(Length::Fill);
-        if draft.sheets.iter().any(|sheet| !sheet) {
-            let mut decks = Row::new().spacing(8);
-            decks = decks.push(chip(
-                "File's decks",
-                draft.into_deck.is_none(),
-                Message::PlaceIn(String::new()),
-            ));
-            for row in self.editor.catalog().decks() {
-                let on = draft.into_deck.as_deref() == Some(row.name.as_str());
-                decks = decks.push(chip(
-                    row.name.as_str(),
-                    on,
-                    Message::PlaceIn(row.name.clone()),
-                ));
-            }
-            body = body.push(decks);
-        }
         for (index, path) in draft.paths.iter().enumerate() {
             let name = path
                 .file_name()
@@ -1016,7 +1029,11 @@ impl App {
                         .color(FG),
                     );
                     for reason in &file.detail {
-                        body = body.push(text(format!("{}: {reason}", file.name)).size(13).color(MUTED));
+                        body = body.push(
+                            text(format!("{}: {reason}", file.name))
+                                .size(13)
+                                .color(MUTED),
+                        );
                     }
                     for deck in &file.silent {
                         body = body.push(
@@ -1037,14 +1054,15 @@ impl App {
                     }
                 }
                 if plan.can_confirm {
-                    body = body.push(wide("Confirm", Message::ConfirmImport));
+                    body = body.push(wide("Confirm", Role::Keep, Message::ConfirmImport));
                 }
             }
             Err(reason) => {
                 body = body.push(text(reason).size(14).color(ACCENT));
             }
         }
-        body.push(wide("Cancel", Message::CancelImport)).into()
+        body.push(wide("Cancel", Role::File, Message::CancelImport))
+            .into()
     }
 
     fn sheet_form<'a>(
@@ -1057,9 +1075,12 @@ impl App {
             .as_ref()
             .map(|names| names.join(", "))
             .unwrap_or_default();
-        let deck = form.deck.clone().unwrap_or_default();
         let mut kinds = row![
-            chip("From the file", form.notetype.is_none(), Message::FormKind(index, None)),
+            chip(
+                "From the file",
+                form.notetype.is_none(),
+                Message::FormKind(index, None)
+            ),
             chip(
                 "Basic",
                 form.notetype == Some(retention_popup::NoteKind::Basic),
@@ -1082,19 +1103,18 @@ impl App {
             form.notetype == Some(retention_popup::NoteKind::Choice),
             Message::FormKind(index, Some(retention_popup::NoteKind::Choice)),
         ));
-        let mut decks = Row::new().spacing(8);
-        for name in self.editor.catalog().decks() {
-            let picked = form.deck.as_deref() == Some(name.name.as_str());
-            decks = decks.push(chip(
-                name.name.as_str(),
-                picked,
-                Message::FormDeck(index, name.name.clone()),
-            ));
-        }
         column![
             row![
-                chip("Tab", form.separator == Some('\t'), Message::FormSeparator(index, '\t')),
-                chip("Comma", form.separator == Some(','), Message::FormSeparator(index, ',')),
+                chip(
+                    "Tab",
+                    form.separator == Some('\t'),
+                    Message::FormSeparator(index, '\t')
+                ),
+                chip(
+                    "Comma",
+                    form.separator == Some(','),
+                    Message::FormSeparator(index, ',')
+                ),
                 chip(
                     "Semicolon",
                     form.separator == Some(';'),
@@ -1103,12 +1123,6 @@ impl App {
             ]
             .spacing(8),
             kinds,
-            decks,
-            text_input("New deck", &deck)
-                .on_input(move |value| Message::FormDeck(index, value))
-                .padding(10)
-                .size(14)
-                .width(Length::Fill),
             text_input("Front, Back", &columns)
                 .on_input(move |value| Message::FormColumns(index, value))
                 .padding(10)
@@ -1189,7 +1203,7 @@ impl App {
             text("Hide this window. The tray icon brings it back.")
                 .size(14)
                 .color(MUTED),
-            wide("Run in background", Message::Background),
+            wide("Run in background", Role::File, Message::Background),
         ]
         .spacing(10)
         .into()
@@ -1244,13 +1258,14 @@ impl App {
         };
         if asking {
             row![
-                wide(confirm, Message::ConfirmDelete),
-                wide("Cancel", Message::CancelDelete),
+                role_button(confirm, Role::Danger, true, Message::ConfirmDelete),
+                wide("Cancel", Role::File, Message::CancelDelete),
             ]
             .spacing(8)
+            .align_y(iced::Alignment::Center)
             .into()
         } else {
-            wide(label, Message::AskDelete)
+            wide(label, Role::Danger, Message::AskDelete)
         }
     }
 
@@ -1267,20 +1282,40 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .into(),
-            review::Card::Answer { prompt, answer } => column![
-                reading(&[prompt.as_str(), answer.as_str()]),
-                row![
-                    card_button("Again", Message::Grade(retention_popup::Grade::Again)),
-                    card_button("Hard", Message::Grade(retention_popup::Grade::Hard)),
-                    card_button("Good", Message::Grade(retention_popup::Grade::Good)),
-                    card_button("Easy", Message::Grade(retention_popup::Grade::Easy)),
+            review::Card::Answer { prompt, answer } => {
+                let waits = self.review.grade_waits();
+                let wait = |index: usize| waits.as_ref().map(|items| items[index].as_str());
+                column![
+                    reading(&[prompt.as_str(), answer.as_str()]),
+                    row![
+                        grade_button(
+                            "Again",
+                            wait(0),
+                            Message::Grade(retention_popup::Grade::Again),
+                        ),
+                        grade_button(
+                            "Hard",
+                            wait(1),
+                            Message::Grade(retention_popup::Grade::Hard),
+                        ),
+                        grade_button(
+                            "Good",
+                            wait(2),
+                            Message::Grade(retention_popup::Grade::Good),
+                        ),
+                        grade_button(
+                            "Easy",
+                            wait(3),
+                            Message::Grade(retention_popup::Grade::Easy),
+                        ),
+                    ]
+                    .spacing(8),
                 ]
-                .spacing(8),
-            ]
-            .spacing(12)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
+                .spacing(12)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+            }
             review::Card::Choice {
                 prompt,
                 choices,
@@ -1399,21 +1434,180 @@ fn control_style(on: bool, status: button::Status, radius: f32) -> button::Style
     }
 }
 
-fn action(label: impl Into<String>, message: Message) -> Element<'static, Message> {
-    button(text(label.into()).size(14).color(FG))
-        .on_press(message)
-        .padding([8, 12])
-        .style(|_, status| control_style(false, status, 8.0))
-        .into()
+fn heading(label: &'static str) -> Element<'static, Message> {
+    text(label).size(12).color(MUTED).into()
 }
 
-fn wide(label: impl Into<String>, message: Message) -> Element<'static, Message> {
+fn list_row(label: impl Into<String>, message: Message) -> Element<'static, Message> {
     button(text(label.into()).size(14).color(FG))
         .on_press(message)
         .width(Length::Fill)
         .padding([8, 12])
-        .style(|_, status| control_style(false, status, 8.0))
+        .style(|_, status| button::Style {
+            background: quiet_hover(status),
+            text_color: FG,
+            border: Border {
+                radius: 8.0.into(),
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            ..button::Style::default()
+        })
         .into()
+}
+
+fn quiet_hover(status: button::Status) -> Option<Background> {
+    if status == button::Status::Hovered {
+        Some(Background::Color(QUIET))
+    } else {
+        None
+    }
+}
+
+fn role_mark(color: Color) -> Element<'static, Message> {
+    container(Space::new())
+        .width(Length::Fixed(8.0))
+        .height(Length::Fixed(8.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border {
+                color,
+                width: 0.0,
+                radius: 2.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn role_ink(role: Role, _filled: bool) -> Color {
+    match role {
+        Role::Study => ON_ACCENT,
+        Role::Danger => DANGER_ON,
+        Role::Keep | Role::File | Role::Nudge => FG,
+    }
+}
+
+fn mark_color(role: Role, _filled: bool) -> Color {
+    match role {
+        Role::Study => ON_ACCENT,
+        Role::Keep => ACCENT,
+        Role::File | Role::Nudge => LINE,
+        Role::Danger => DANGER_ON,
+    }
+}
+
+fn danger_style(filled: bool, status: button::Status) -> button::Style {
+    let color = if filled {
+        DANGER_HOT
+    } else if status == button::Status::Hovered {
+        DANGER_HOVER
+    } else {
+        DANGER
+    };
+    button::Style {
+        background: Some(Background::Color(color)),
+        text_color: DANGER_ON,
+        border: Border {
+            radius: 10.0.into(),
+            width: 0.0,
+            color: Color::TRANSPARENT,
+        },
+        ..button::Style::default()
+    }
+}
+
+fn role_style(role: Role, filled: bool, status: button::Status) -> button::Style {
+    match role {
+        Role::Study => button::Style {
+            background: Some(Background::Color(ACCENT)),
+            text_color: ON_ACCENT,
+            border: Border {
+                radius: 10.0.into(),
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            ..button::Style::default()
+        },
+        Role::Keep => button::Style {
+            background: Some(Background::Color(KEEP_FILL)),
+            text_color: FG,
+            border: Border {
+                radius: 10.0.into(),
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            ..button::Style::default()
+        },
+        Role::File => button::Style {
+            background: quiet_hover(status),
+            text_color: FG,
+            border: Border {
+                radius: 10.0.into(),
+                width: 1.0,
+                color: LINE,
+            },
+            ..button::Style::default()
+        },
+        Role::Danger => danger_style(filled, status),
+        Role::Nudge => button::Style {
+            background: quiet_hover(status),
+            text_color: FG,
+            border: Border {
+                radius: 8.0.into(),
+                width: 1.0,
+                color: LINE,
+            },
+            ..button::Style::default()
+        },
+    }
+}
+
+fn role_button(
+    label: impl Into<String>,
+    role: Role,
+    filled: bool,
+    message: Message,
+) -> Element<'static, Message> {
+    let label = label.into();
+    let ink = role_ink(role, filled);
+    let size = if role == Role::Nudge { 13.0 } else { 14.0 };
+    let pad: [u16; 2] = match role {
+        Role::Study => [12, 14],
+        Role::Nudge => [6, 10],
+        Role::Keep | Role::File | Role::Danger => [11, 14],
+    };
+    let content: Element<'static, Message> = if role == Role::Nudge {
+        text(label).size(size).color(ink).into()
+    } else {
+        row![
+            role_mark(mark_color(role, filled)),
+            text(label).size(size).color(ink).width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center)
+        .width(Length::Fill)
+        .into()
+    };
+    let width = if role == Role::Nudge {
+        Length::Shrink
+    } else {
+        Length::Fill
+    };
+    button(content)
+        .on_press(message)
+        .width(width)
+        .padding(pad)
+        .style(move |_, status| role_style(role, filled, status))
+        .into()
+}
+
+fn action(label: impl Into<String>, message: Message) -> Element<'static, Message> {
+    role_button(label, Role::Nudge, false, message)
+}
+
+fn wide(label: impl Into<String>, role: Role, message: Message) -> Element<'static, Message> {
+    role_button(label, role, false, message)
 }
 
 fn marked(label: impl Into<String>, on: bool, message: Message) -> Element<'static, Message> {
@@ -1421,8 +1615,248 @@ fn marked(label: impl Into<String>, on: bool, message: Message) -> Element<'stat
 }
 
 fn bar_item(label: impl Into<String>, on: bool, message: Message) -> Element<'static, Message> {
-    nav_button(label, on, message, Length::Shrink)
+    button(
+        text(label.into())
+            .size(14)
+            .color(if on { ON_ACCENT } else { FG }),
+    )
+    .on_press(message)
+    .width(Length::Shrink)
+    .padding([11, 14])
+    .style(move |_, status| {
+        if on {
+            button::Style {
+                background: Some(Background::Color(ACCENT)),
+                text_color: ON_ACCENT,
+                border: Border {
+                    radius: 10.0.into(),
+                    width: 1.0,
+                    color: ACCENT,
+                },
+                ..button::Style::default()
+            }
+        } else {
+            role_style(Role::File, false, status)
+        }
+    })
+    .into()
 }
+
+fn library_row(
+    id: &str,
+    expanded: bool,
+    tail: bool,
+    selected: bool,
+    lane: usize,
+    time: f32,
+) -> Element<'static, Message> {
+    let mark = if expanded { "▾" } else { "▸" };
+    row![
+        tree_icon(mark, 18.0, Message::ToggleBranch(id.to_string())),
+        library_gutter(tail, lane, time),
+        tree_name(id.to_string(), selected, Message::EditRoot(id.to_string())),
+        tree_icon("+", 28.0, Message::NewDeckIn(id.to_string())),
+    ]
+    .spacing(2)
+    .height(Length::Fixed(TREE_ROW))
+    .align_y(iced::Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+fn deck_row(
+    library: &str,
+    deck: &str,
+    selected: bool,
+    last: bool,
+    lane: usize,
+    time: f32,
+) -> Element<'static, Message> {
+    row![
+        Space::new().width(Length::Fixed(18.0)),
+        deck_gutter(lane, time, last),
+        tree_name(
+            deck.to_string(),
+            selected,
+            Message::OpenDeck(library.to_string(), deck.to_string()),
+        ),
+    ]
+    .spacing(2)
+    .height(Length::Fixed(TREE_ROW))
+    .align_y(iced::Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+fn library_gutter(tail: bool, lane: usize, time: f32) -> Element<'static, Message> {
+    let node = column![
+        Space::new().height(Length::Fill),
+        folder_icon(lane_bright(lane)),
+        track_vein(tail, lane, time),
+    ]
+    .spacing(0)
+    .width(Length::Fixed(TREE_TRACK))
+    .height(Length::Fixed(TREE_ROW));
+    container(node)
+        .width(Length::Fixed(TREE_GUTTER))
+        .height(Length::Fixed(TREE_ROW))
+        .into()
+}
+
+fn deck_gutter(lane: usize, time: f32, last: bool) -> Element<'static, Message> {
+    let spine = column![track_vein(true, lane, time), track_vein(!last, lane, time)]
+        .spacing(0)
+        .width(Length::Fixed(TREE_TRACK))
+        .height(Length::Fixed(TREE_ROW));
+    let branch = row![
+        Space::new().width(Length::Fixed(TREE_TRACK / 2.0)),
+        container(vein(Length::Fill, Length::Fixed(4.0), lane, time))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(iced::alignment::Vertical::Center),
+        card_icon(lane_bright(lane)),
+    ]
+    .spacing(0)
+    .align_y(iced::Alignment::Center)
+    .width(Length::Fixed(TREE_GUTTER))
+    .height(Length::Fixed(TREE_ROW));
+    Stack::with_children([spine.into(), branch.into()])
+        .width(Length::Fixed(TREE_GUTTER))
+        .height(Length::Fixed(TREE_ROW))
+        .into()
+}
+
+fn track_vein(show: bool, lane: usize, time: f32) -> Element<'static, Message> {
+    let mark: Element<'static, Message> = if show {
+        vein(Length::Fixed(6.0), Length::Fill, lane, time)
+    } else {
+        Space::new()
+            .width(Length::Fixed(6.0))
+            .height(Length::Fill)
+            .into()
+    };
+    container(
+        container(mark)
+            .width(Length::Fixed(TREE_SPINE))
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center),
+    )
+    .width(Length::Fixed(TREE_TRACK))
+    .height(Length::Fill)
+    .align_x(iced::alignment::Horizontal::Center)
+    .into()
+}
+
+fn vein(width: Length, height: Length, lane: usize, time: f32) -> Element<'static, Message> {
+    Shader::new(smoke::Smoke::Vein { time, lane })
+        .width(width)
+        .height(height)
+        .into()
+}
+
+fn lane_bright(lane: usize) -> Color {
+    let (_, bright) = smoke::lane(lane);
+    Color::from_rgb(bright[0], bright[1], bright[2])
+}
+
+fn folder_icon(color: Color) -> Element<'static, Message> {
+    column![
+        container(Space::new())
+            .width(Length::Fixed(7.0))
+            .height(Length::Fixed(3.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(color)),
+                border: Border {
+                    color,
+                    width: 0.0,
+                    radius: 1.0.into(),
+                },
+                ..Default::default()
+            }),
+        container(Space::new())
+            .width(Length::Fixed(TREE_TRACK))
+            .height(Length::Fixed(8.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(color)),
+                border: Border {
+                    color,
+                    width: 0.0,
+                    radius: 1.5.into(),
+                },
+                ..Default::default()
+            }),
+    ]
+    .spacing(0)
+    .width(Length::Fixed(TREE_TRACK))
+    .into()
+}
+
+fn card_icon(color: Color) -> Element<'static, Message> {
+    container(
+        container(Space::new())
+            .width(Length::Fixed(7.0))
+            .height(Length::Fixed(1.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(color)),
+                ..Default::default()
+            }),
+    )
+    .width(Length::Fixed(11.0))
+    .height(Length::Fixed(13.0))
+    .align_x(iced::alignment::Horizontal::Center)
+    .align_y(iced::alignment::Vertical::Center)
+    .style(move |_| container::Style {
+        border: Border {
+            color,
+            width: 1.0,
+            radius: 2.0.into(),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn tree_name(label: String, on: bool, message: Message) -> Element<'static, Message> {
+    button(text(label).size(14).color(if on { ON_ACCENT } else { FG }))
+        .on_press(message)
+        .width(Length::Fill)
+        .padding([4, 6])
+        .style(move |_, status| button::Style {
+            background: if on {
+                Some(Background::Color(ACCENT))
+            } else if status == button::Status::Hovered {
+                Some(Background::Color(Color::from_rgb8(0x2e, 0x30, 0x38)))
+            } else {
+                None
+            },
+            text_color: if on { ON_ACCENT } else { FG },
+            border: Border {
+                radius: 4.0.into(),
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            ..button::Style::default()
+        })
+        .into()
+}
+
+fn tree_icon(label: &'static str, width: f32, message: Message) -> Element<'static, Message> {
+    button(text(label).size(14).color(FG))
+        .on_press(message)
+        .width(Length::Fixed(width))
+        .padding(2)
+        .style(|_, status| button::Style {
+            background: if status == button::Status::Hovered {
+                Some(Background::Color(Color::from_rgb8(0x2e, 0x30, 0x38)))
+            } else {
+                None
+            },
+            text_color: FG,
+            ..button::Style::default()
+        })
+        .into()
+}
+
 
 fn nav_button(
     label: impl Into<String>,
@@ -1489,6 +1923,30 @@ fn quest_card(inner: Element<'_, Message>) -> Element<'_, Message> {
             },
             ..Default::default()
         })
+        .into()
+}
+
+fn grade_button(
+    name: &'static str,
+    wait: Option<&str>,
+    message: Message,
+) -> Element<'static, Message> {
+    let body: Element<'static, Message> = match wait {
+        Some(wait) => column![
+            text(name).size(16).color(FG),
+            text(wait.to_string()).size(16).color(FG),
+        ]
+        .spacing(2)
+        .align_x(iced::alignment::Horizontal::Center)
+        .width(Length::Fill)
+        .into(),
+        None => text(name).size(16).color(FG).into(),
+    };
+    button(body)
+        .on_press(message)
+        .width(Length::Fill)
+        .padding([8, 12])
+        .style(|_, status| control_style(false, status, 12.0))
         .into()
 }
 
@@ -1623,9 +2081,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closing_the_window_reaches_the_desk() {
+        let id = iced::window::Id::unique();
+        let event = iced::Event::Window(iced::window::Event::Closed);
+        match listen(event, iced::event::Status::Ignored, id) {
+            Some(Message::CloseRequested(got)) => assert_eq!(got, id),
+            other => panic!("closed window was not a close message: {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_file_uri_becomes_a_path() {
         let plain = ashpd::Uri::parse("file:///home/x/notes.csv").unwrap();
-        assert_eq!(path_from_uri(&plain).unwrap(), PathBuf::from("/home/x/notes.csv"));
+        assert_eq!(
+            path_from_uri(&plain).unwrap(),
+            PathBuf::from("/home/x/notes.csv")
+        );
         let spaced = ashpd::Uri::parse("file://localhost/home/x/my%20notes.txt").unwrap();
         assert_eq!(
             path_from_uri(&spaced).unwrap(),

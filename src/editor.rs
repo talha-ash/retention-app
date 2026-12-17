@@ -1,5 +1,6 @@
 //! The library screen. The saved rows stay in `Catalog`. This owns the unsaved draft.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::library::{self, Catalog};
@@ -25,39 +26,27 @@ pub enum Pending {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Hours {
-    Inherit { start: i64, end: i64, gap: i64 },
-    Override { start: i64, end: i64, gap: i64 },
+pub struct Hours {
+    start: i64,
+    end: i64,
+    gap: i64,
 }
 
 impl Hours {
     pub fn start(self) -> i64 {
-        match self {
-            Hours::Inherit { start, .. } | Hours::Override { start, .. } => start,
-        }
+        self.start
     }
 
     pub fn end(self) -> i64 {
-        match self {
-            Hours::Inherit { end, .. } | Hours::Override { end, .. } => end,
-        }
+        self.end
     }
 
     pub fn gap(self) -> i64 {
-        match self {
-            Hours::Inherit { gap, .. } | Hours::Override { gap, .. } => gap,
-        }
-    }
-
-    pub fn own(self) -> bool {
-        matches!(self, Hours::Override { .. })
+        self.gap
     }
 
     fn with_clock(self, start: i64, end: i64, gap: i64) -> Self {
-        match self {
-            Hours::Inherit { .. } => Hours::Inherit { start, end, gap },
-            Hours::Override { .. } => Hours::Override { start, end, gap },
-        }
+        Self { start, end, gap }
     }
 }
 
@@ -77,7 +66,6 @@ pub enum Follow {
 
 pub struct ImportDraft {
     pub paths: Vec<PathBuf>,
-    pub sheets: Vec<bool>,
     pub ask: Vec<bool>,
     pub forms: Vec<retention_popup::SheetForm>,
     pub plan: Result<library::ImportPlan, String>,
@@ -96,6 +84,8 @@ pub struct Editor {
     pending: Option<Pending>,
     draft: Option<ImportDraft>,
     import_target: Option<String>,
+    cards_open: bool,
+    collapsed: HashSet<String>,
 }
 
 impl Editor {
@@ -103,7 +93,7 @@ impl Editor {
         Self {
             catalog: Catalog::load(data_dir),
             selected: None,
-            hours: Hours::Inherit {
+            hours: Hours {
                 start: 540,
                 end: 1080,
                 gap: 45,
@@ -114,7 +104,55 @@ impl Editor {
             pending: None,
             draft: None,
             import_target: None,
+            cards_open: false,
+            collapsed: HashSet::new(),
         }
+    }
+
+    pub fn branch_open(&self, id: &str) -> bool {
+        !self.collapsed.contains(id)
+    }
+
+    pub fn toggle_branch(&mut self, id: &str) {
+        if !self.collapsed.remove(id) {
+            self.collapsed.insert(id.to_string());
+        }
+    }
+
+    pub fn new_deck_in(&mut self, id: &str) -> Follow {
+        self.collapsed.remove(id);
+        if self.catalog.open_id() != Some(id) {
+            let follow = self.open_root(id);
+            if follow != Follow::Reload {
+                return follow;
+            }
+        }
+        self.new_deck()
+    }
+
+    pub fn open_deck(&mut self, library: &str, deck: &str) -> Follow {
+        self.collapsed.remove(library);
+        let switched = self.catalog.open_id() != Some(library);
+        if switched {
+            let follow = self.open_root(library);
+            if follow != Follow::Reload {
+                return follow;
+            }
+        }
+        self.edit_deck(deck);
+        if switched {
+            Follow::Reload
+        } else {
+            Follow::Stay
+        }
+    }
+
+    pub fn cards_open(&self) -> bool {
+        self.cards_open
+    }
+
+    pub fn toggle_cards(&mut self) {
+        self.cards_open = !self.cards_open;
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -169,9 +207,6 @@ impl Editor {
         let follow = self.accept(opened);
         if follow == Follow::Reload {
             self.name = id.to_string();
-            if let Ok(rules) = self.catalog.root_rules() {
-                self.hours = self.hours.with_clock(rules.start, rules.end, rules.gap);
-            }
             self.place = Place::Inside(Focus::Library);
             self.pending = None;
             self.selected = None;
@@ -200,14 +235,14 @@ impl Editor {
         let Some(row) = row else {
             return;
         };
-        if let library::DeliveryChoice::Override { start, end, gap } = row.delivery {
-            self.hours = Hours::Override { start, end, gap };
-        } else {
-            let start = self.hours.start();
-            let end = self.hours.end();
-            let gap = self.hours.gap();
-            self.hours = Hours::Inherit { start, end, gap };
+        if !matches!(&self.place, Place::Inside(Focus::Deck(current)) if current == name) {
+            self.cards_open = false;
         }
+        self.hours = Hours {
+            start: row.schedule.start,
+            end: row.schedule.end,
+            gap: row.schedule.gap,
+        };
         self.selected = Some(name.to_string());
         self.name = name.to_string();
         self.place = Place::Inside(Focus::Deck(name.to_string()));
@@ -236,20 +271,23 @@ impl Editor {
         self.name = text.into();
     }
 
-    pub fn show_inherit(&mut self) {
-        self.hours = Hours::Inherit {
-            start: self.hours.start(),
-            end: self.hours.end(),
-            gap: self.hours.gap(),
+    pub fn run_deck(&mut self, name: &str) -> Follow {
+        let Some(on) = self
+            .catalog
+            .decks()
+            .iter()
+            .find(|deck| deck.name == name)
+            .map(|deck| deck.schedule.on)
+        else {
+            return self.fail(library::Error::MissingDeck);
         };
-    }
-
-    pub fn show_override(&mut self) {
-        self.hours = Hours::Override {
-            start: self.hours.start(),
-            end: self.hours.end(),
-            gap: self.hours.gap(),
-        };
+        match self.catalog.set_on(name, !on) {
+            Ok(()) => {
+                self.status.clear();
+                Follow::Reload
+            }
+            Err(err) => self.fail(err),
+        }
     }
 
     pub fn nudge(&mut self, step: Step, up: bool) {
@@ -270,14 +308,6 @@ impl Editor {
             let Some(id) = self.catalog.open_id().map(str::to_string) else {
                 return Follow::Stay;
             };
-            let saved = self.catalog.set_root_rules(
-                self.hours.start(),
-                self.hours.end(),
-                self.hours.gap(),
-            );
-            if self.accept(saved) != Follow::Reload {
-                return Follow::Stay;
-            }
             if self.name.trim() != id {
                 let renamed = self.catalog.rename_root(&id, &self.name);
                 return self.accept(renamed);
@@ -288,15 +318,12 @@ impl Editor {
             let Some(name) = self.selected.clone() else {
                 return Follow::Stay;
             };
-            let own = self.hours.own();
-            let start = self.hours.start();
-            let end = self.hours.end();
-            let gap = self.hours.gap();
-            let saved = if own {
-                self.catalog.set_override(&name, start, end, gap)
-            } else {
-                self.catalog.set_inherit(&name)
-            };
+            let saved = self.catalog.set_hours(
+                &name,
+                self.hours.start(),
+                self.hours.end(),
+                self.hours.gap(),
+            );
             if self.accept(saved) != Follow::Reload {
                 return Follow::Stay;
             }
@@ -328,11 +355,9 @@ impl Editor {
             return;
         }
         let mut forms = Vec::new();
-        let mut sheets = Vec::new();
         let mut ask = Vec::new();
         for path in &paths {
             let sheet = path.extension().and_then(|ext| ext.to_str()) != Some("apkg");
-            sheets.push(sheet);
             let (form, needs) = if sheet {
                 named_form(path)
             } else {
@@ -343,7 +368,6 @@ impl Editor {
         }
         self.draft = Some(ImportDraft {
             paths,
-            sheets,
             ask,
             forms,
             plan: Ok(library::ImportPlan {
@@ -355,15 +379,6 @@ impl Editor {
             faces: Vec::new(),
             into_deck: self.import_target.take(),
         });
-        self.replan();
-    }
-
-    pub fn place_in(&mut self, deck: String) {
-        let trimmed = deck.trim().to_string();
-        let into_deck = if trimmed.is_empty() { None } else { Some(trimmed) };
-        if let Some(draft) = self.draft.as_mut() {
-            draft.into_deck = into_deck;
-        }
         self.replan();
     }
 
@@ -384,7 +399,11 @@ impl Editor {
     pub fn set_deck(&mut self, index: usize, deck: String) {
         if let Some(form) = self.form_mut(index) {
             let trimmed = deck.trim().to_string();
-            form.deck = if trimmed.is_empty() { None } else { Some(trimmed) };
+            form.deck = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
         }
         self.replan();
     }
@@ -396,7 +415,11 @@ impl Editor {
                 .map(|name| name.trim().to_string())
                 .filter(|name| !name.is_empty())
                 .collect();
-            form.columns = if columns.is_empty() { None } else { Some(columns) };
+            form.columns = if columns.is_empty() {
+                None
+            } else {
+                Some(columns)
+            };
         }
         self.replan();
     }
@@ -466,7 +489,9 @@ impl Editor {
         let paths = draft.paths.clone();
         let forms = draft.forms.clone();
         let into_deck = draft.into_deck.clone();
-        let plan = self.catalog.plan_import(&paths, &forms, into_deck.as_deref());
+        let plan = self
+            .catalog
+            .plan_import(&paths, &forms, into_deck.as_deref());
         let faces = preview_faces(&paths, &forms);
         let Some(draft) = self.draft.as_mut() else {
             return;
@@ -477,7 +502,10 @@ impl Editor {
 
     pub fn ask_delete(&mut self) {
         self.pending = match &self.place {
-            Place::Inside(Focus::Library) => self.catalog.open_id().map(|id| Pending::Root(id.to_string())),
+            Place::Inside(Focus::Library) => self
+                .catalog
+                .open_id()
+                .map(|id| Pending::Root(id.to_string())),
             Place::Inside(Focus::Deck(_)) => self.selected.clone().map(Pending::Deck),
             _ => None,
         };
@@ -496,7 +524,7 @@ impl Editor {
                 let removed = self.catalog.delete_root(&id);
                 let follow = self.accept(removed);
                 if follow == Follow::Reload && self.catalog.open_id().is_none() {
-                    self.place = Place::Libraries;
+                    self.libraries();
                     self.selected = None;
                     Follow::ReloadAndClose
                 } else {
@@ -626,7 +654,14 @@ fn face_preview(file: &retention_popup::TextFile) -> String {
             .filter(|name| {
                 !matches!(
                     *name,
-                    "Front" | "Back" | "Text" | "Prompt" | "Choices" | "Correct" | "Explain" | "guid"
+                    "Front"
+                        | "Back"
+                        | "Text"
+                        | "Prompt"
+                        | "Choices"
+                        | "Correct"
+                        | "Explain"
+                        | "guid"
                 )
             })
             .collect();
@@ -712,6 +747,7 @@ fn status_line(err: library::Error) -> &'static str {
         library::Error::BadFileName => "That file cannot be imported.",
         library::Error::Failed => "That did not work.",
         library::Error::Exists => "That name is already used.",
+        library::Error::Full => "Only 4 decks can run.",
     }
 }
 
@@ -720,94 +756,95 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_new_screen_starts_at_nine_and_keeps_the_numbers_when_the_schedule_flips() {
+    fn a_new_screen_starts_at_nine() {
         let dir = scratch();
         let mut editor = Editor::load(&dir);
-        assert_eq!(
-            editor.hours(),
-            Hours::Inherit {
-                start: 540,
-                end: 1080,
-                gap: 45
-            }
-        );
+        assert_eq!(editor.hours().start(), 540);
+        assert_eq!(editor.hours().end(), 1080);
+        assert_eq!(editor.hours().gap(), 45);
         editor.nudge(Step::Start, true);
-        assert_eq!(editor.hours().start(), 570);
-        editor.show_override();
         editor.nudge(Step::Gap, true);
-        assert_eq!(
-            editor.hours(),
-            Hours::Override {
-                start: 570,
-                end: 1080,
-                gap: 50
-            }
-        );
-        editor.show_inherit();
-        assert_eq!(
-            editor.hours(),
-            Hours::Inherit {
-                start: 570,
-                end: 1080,
-                gap: 50
-            }
-        );
+        assert_eq!(editor.hours().start(), 570);
+        assert_eq!(editor.hours().gap(), 50);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn saving_a_deck_writes_inherit_until_the_override_is_saved() {
+    fn saving_a_deck_keeps_its_run_flag() {
         let dir = scratch();
         let mut editor = Editor::load(&dir);
         assert_eq!(editor.new_root(), Follow::Reload);
-        assert!(matches!(editor.place(), Place::Inside(Focus::Library)));
         assert_eq!(editor.new_deck(), Follow::Reload);
         assert_eq!(editor.selected(), Some("Deck"));
-        assert!(!editor.hours().own());
-        assert_eq!(editor.save_page(), Follow::Reload);
-        assert_eq!(
-            editor.catalog().decks()[0].delivery,
-            library::DeliveryChoice::Inherit
-        );
-        editor.show_override();
+        assert!(!editor.catalog().decks()[0].schedule.on);
         editor.nudge(Step::Gap, true);
         assert_eq!(editor.save_page(), Follow::Reload);
-        assert_eq!(
-            editor.catalog().decks()[0].delivery,
-            library::DeliveryChoice::Override {
-                start: 540,
-                end: 1080,
-                gap: 50
-            }
-        );
+        assert_eq!(editor.catalog().decks()[0].schedule.gap, 50);
+        assert!(!editor.catalog().decks()[0].schedule.on);
         editor.edit_deck("Deck");
         assert_eq!(editor.hours().gap(), 50);
-        assert!(editor.hours().own());
-        editor.show_inherit();
-        assert_eq!(editor.hours().gap(), 50);
-        assert_eq!(editor.save_page(), Follow::Reload);
-        assert_eq!(
-            editor.catalog().decks()[0].delivery,
-            library::DeliveryChoice::Inherit
-        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn a_window_that_ends_when_it_starts_stays_on_the_page() {
+    fn the_fifth_deck_stays_off_and_says_so() {
         let dir = scratch();
         let mut editor = Editor::load(&dir);
         assert_eq!(editor.new_root(), Follow::Reload);
+        for _ in 0..5 {
+            assert_eq!(editor.new_deck(), Follow::Reload);
+        }
         let id = editor.catalog().open_id().unwrap().to_string();
-        editor.set_name("renamed");
+        editor.libraries();
+        assert_eq!(editor.open_root(&id), Follow::Reload);
+        let names: Vec<String> = editor
+            .catalog()
+            .decks()
+            .iter()
+            .map(|deck| deck.name.clone())
+            .collect();
+        for name in &names[..4] {
+            assert_eq!(editor.run_deck(name), Follow::Reload);
+        }
+        assert_eq!(editor.run_deck(&names[4]), Follow::Stay);
+        assert_eq!(editor.status(), "Only 4 decks can run.");
+        assert!(!editor.catalog().decks()[4].schedule.on);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_window_that_ends_when_it_starts_stays_on_the_deck_page() {
+        let dir = scratch();
+        let mut editor = Editor::load(&dir);
+        assert_eq!(editor.new_root(), Follow::Reload);
+        assert_eq!(editor.new_deck(), Follow::Reload);
         for _ in 0..18 {
             editor.nudge(Step::End, false);
         }
         assert_eq!(editor.hours().end(), 540);
         assert_eq!(editor.save_page(), Follow::Stay);
         assert_eq!(editor.status(), "The end has to be after the start.");
-        assert_eq!(editor.catalog().open_id(), Some(id.as_str()));
-        assert!(matches!(editor.place(), Place::Inside(Focus::Library)));
+        assert_eq!(editor.catalog().decks()[0].schedule.end, 1080);
+        assert!(matches!(editor.place(), Place::Inside(Focus::Deck(_))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn switching_decks_hides_the_card_list() {
+        let dir = scratch();
+        let mut editor = Editor::load(&dir);
+        assert_eq!(editor.new_root(), Follow::Reload);
+        assert_eq!(editor.new_deck(), Follow::Reload);
+        assert_eq!(editor.new_deck(), Follow::Reload);
+        assert!(!editor.cards_open());
+        editor.edit_deck("Deck");
+        assert!(!editor.cards_open());
+        editor.toggle_cards();
+        assert!(editor.cards_open());
+        editor.edit_deck("Deck");
+        assert!(editor.cards_open());
+        editor.edit_deck("Deck 2");
+        assert!(!editor.cards_open());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -822,6 +859,58 @@ mod tests {
         assert!(editor.catalog().open_id().is_none());
         assert!(!editor.catalog().root_ids().contains(&id));
         assert!(matches!(editor.place(), Place::Libraries));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_deck_in_adds_the_deck_in_that_library() {
+        let dir = scratch();
+        let mut editor = Editor::load(&dir);
+        assert_eq!(editor.new_root(), Follow::Reload);
+        assert_eq!(editor.new_root(), Follow::Reload);
+        assert_eq!(editor.catalog().open_id(), Some("r2"));
+        editor.toggle_branch("r1");
+        assert_eq!(editor.new_deck_in("r1"), Follow::Reload);
+        assert!(editor.branch_open("r1"));
+        assert_eq!(editor.catalog().open_id(), Some("r1"));
+        assert_eq!(editor.selected(), Some("Deck"));
+        let branches = editor.catalog().branches();
+        assert_eq!(branches[0].id, "r1");
+        assert_eq!(branches[0].decks, vec!["Deck".to_string()]);
+        assert_eq!(branches[1].id, "r2");
+        assert!(branches[1].decks.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_deck_selects_that_deck_in_its_library() {
+        let dir = scratch();
+        let mut editor = Editor::load(&dir);
+        assert_eq!(editor.new_root(), Follow::Reload);
+        assert_eq!(editor.new_deck(), Follow::Reload);
+        assert_eq!(editor.new_root(), Follow::Reload);
+        assert_eq!(editor.catalog().open_id(), Some("r2"));
+        editor.toggle_branch("r1");
+        assert_eq!(editor.open_deck("r1", "Deck"), Follow::Reload);
+        assert!(editor.branch_open("r1"));
+        assert_eq!(editor.selected(), Some("Deck"));
+        assert_eq!(
+            editor.place(),
+            &Place::Inside(Focus::Deck("Deck".to_string()))
+        );
+        assert_eq!(editor.catalog().open_id(), Some("r1"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_branch_starts_open_and_toggles_shut() {
+        let dir = scratch();
+        let mut editor = Editor::load(&dir);
+        assert!(editor.branch_open("r1"));
+        editor.toggle_branch("r1");
+        assert!(!editor.branch_open("r1"));
+        editor.toggle_branch("r1");
+        assert!(editor.branch_open("r1"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
