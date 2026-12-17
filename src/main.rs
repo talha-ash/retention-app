@@ -243,8 +243,8 @@ impl App {
             review::Review::choose_root(dir, requested.as_deref().filter(|id| !id.is_empty()))
         });
         let mut review = review::Review::new();
-        if let (Some(dir), Some(id)) = (data.as_ref(), chosen.as_ref()) {
-            let _ = review.load(dir, id);
+        if let Some(dir) = data.as_ref() {
+            review.load_for_study(dir, chosen.as_deref());
         }
         let mut editor = editor::Editor::load(data.as_deref().unwrap_or(Path::new("")));
         if let Some(id) = &chosen {
@@ -509,7 +509,7 @@ impl App {
             return;
         };
         let Some(id) = self.editor.catalog().open_id().map(str::to_string) else {
-            let _ = self.review.load(&dir, "");
+            self.review.load_for_study(&dir, None);
             return;
         };
         let _ = self.review.load(&dir, &id);
