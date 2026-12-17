@@ -399,7 +399,11 @@ impl Editor {
     pub fn set_deck(&mut self, index: usize, deck: String) {
         if let Some(form) = self.form_mut(index) {
             let trimmed = deck.trim().to_string();
-            form.deck = if trimmed.is_empty() { None } else { Some(trimmed) };
+            form.deck = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
         }
         self.replan();
     }
@@ -411,7 +415,11 @@ impl Editor {
                 .map(|name| name.trim().to_string())
                 .filter(|name| !name.is_empty())
                 .collect();
-            form.columns = if columns.is_empty() { None } else { Some(columns) };
+            form.columns = if columns.is_empty() {
+                None
+            } else {
+                Some(columns)
+            };
         }
         self.replan();
     }
@@ -481,7 +489,9 @@ impl Editor {
         let paths = draft.paths.clone();
         let forms = draft.forms.clone();
         let into_deck = draft.into_deck.clone();
-        let plan = self.catalog.plan_import(&paths, &forms, into_deck.as_deref());
+        let plan = self
+            .catalog
+            .plan_import(&paths, &forms, into_deck.as_deref());
         let faces = preview_faces(&paths, &forms);
         let Some(draft) = self.draft.as_mut() else {
             return;
@@ -492,7 +502,10 @@ impl Editor {
 
     pub fn ask_delete(&mut self) {
         self.pending = match &self.place {
-            Place::Inside(Focus::Library) => self.catalog.open_id().map(|id| Pending::Root(id.to_string())),
+            Place::Inside(Focus::Library) => self
+                .catalog
+                .open_id()
+                .map(|id| Pending::Root(id.to_string())),
             Place::Inside(Focus::Deck(_)) => self.selected.clone().map(Pending::Deck),
             _ => None,
         };
@@ -641,7 +654,14 @@ fn face_preview(file: &retention_popup::TextFile) -> String {
             .filter(|name| {
                 !matches!(
                     *name,
-                    "Front" | "Back" | "Text" | "Prompt" | "Choices" | "Correct" | "Explain" | "guid"
+                    "Front"
+                        | "Back"
+                        | "Text"
+                        | "Prompt"
+                        | "Choices"
+                        | "Correct"
+                        | "Explain"
+                        | "guid"
                 )
             })
             .collect();
@@ -805,10 +825,7 @@ mod tests {
         assert_eq!(editor.save_page(), Follow::Stay);
         assert_eq!(editor.status(), "The end has to be after the start.");
         assert_eq!(editor.catalog().decks()[0].schedule.end, 1080);
-        assert!(matches!(
-            editor.place(),
-            Place::Inside(Focus::Deck(_))
-        ));
+        assert!(matches!(editor.place(), Place::Inside(Focus::Deck(_))));
         let _ = std::fs::remove_dir_all(dir);
     }
 
