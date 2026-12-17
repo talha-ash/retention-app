@@ -259,6 +259,7 @@ enum Message {
     AskNext,
     AskClose,
     AskQuery(String),
+    AskMore(String),
     Opened(iced::window::Id),
     CloseRequested(iced::window::Id),
     Boot,
@@ -515,6 +516,7 @@ impl App {
             Message::Tray(tray::TrayEvent::AskNow) => self.begin_sitting(ask::Sitting::ask_form()),
             Message::Tray(tray::TrayEvent::Search) => self.begin_sitting(ask::Sitting::Search {
                 query: String::new(),
+                open: Vec::new(),
             }),
             Message::AskCount(value) => {
                 self.ask_error.clear();
@@ -538,6 +540,10 @@ impl App {
             }
             Message::AskQuery(value) => {
                 self.sitting.set_query(value);
+                Task::none()
+            }
+            Message::AskMore(key) => {
+                self.sitting.toggle_open(key);
                 Task::none()
             }
             Message::AskStart => match self.sitting.start(&self.review.snapshot()) {
@@ -1437,7 +1443,7 @@ impl App {
                 filter,
             } => self.ask_form(count, from, to, *filter),
             ask::Sitting::Asking { cards, index } => asking_card(cards, *index),
-            ask::Sitting::Search { query } => self.search_list(query),
+            ask::Sitting::Search { query, open } => self.search_list(query, open),
         }
     }
 
@@ -1504,28 +1510,14 @@ impl App {
         body.push(card_button("Start", Message::AskStart)).into()
     }
 
-    fn search_list(&self, query: &str) -> Element<'_, Message> {
+    fn search_list(&self, query: &str, open: &[String]) -> Element<'_, Message> {
         let library = self.review.snapshot();
         let hits = ask::search(&library, query);
         let mut rows = Column::new().spacing(14).width(Length::Fill);
         for hit in hits {
-            rows = rows.push(
-                column![
-                    text(hit.deck.clone()).size(12).color(MUTED),
-                    text(hit.prompt.clone())
-                        .size(16)
-                        .color(FG)
-                        .width(Length::Fill)
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                    text(hit.answer.clone())
-                        .size(15)
-                        .color(FG)
-                        .width(Length::Fill)
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-            );
+            let key = ask::card_key(hit);
+            let expanded = open.iter().any(|item| item == &key);
+            rows = rows.push(search_hit(hit, expanded));
         }
         column![
             ask_header("Search"),
@@ -1619,6 +1611,49 @@ impl App {
             }
         }
     }
+}
+
+fn search_hit(hit: &ask::ListedCard, expanded: bool) -> Element<'static, Message> {
+    let key = ask::card_key(hit);
+    let mut back = Column::new().spacing(4).width(Length::Fill);
+    match ask::fold_back(&hit.answer, expanded) {
+        ask::BackFold::Whole(text) => back = back.push(wrapped(text, 15.0, FG)),
+        ask::BackFold::Folded(text) => {
+            back = back.push(wrapped(text, 15.0, FG));
+            back = back.push(more_button("More", key));
+        }
+        ask::BackFold::Open(text) => {
+            back = back.push(wrapped(text, 15.0, FG));
+            back = back.push(more_button("Less", key));
+        }
+    }
+    column![
+        text(hit.deck.clone()).size(12).color(MUTED),
+        text("Front").size(12).color(MUTED),
+        wrapped(hit.prompt.clone(), 16.0, FG),
+        text("Back").size(12).color(MUTED),
+        back,
+    ]
+    .spacing(2)
+    .width(Length::Fill)
+    .into()
+}
+
+fn wrapped(value: String, size: f32, color: Color) -> Element<'static, Message> {
+    text(value)
+        .size(size)
+        .color(color)
+        .width(Length::Fill)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .into()
+}
+
+fn more_button(label: &'static str, key: String) -> Element<'static, Message> {
+    button(text(label).size(14).color(ACCENT))
+        .on_press(Message::AskMore(key))
+        .padding([2, 0])
+        .style(|_, status| control_style(false, status, 8.0))
+        .into()
 }
 
 fn asking_card(cards: &[ask::ListedCard], index: usize) -> Element<'_, Message> {

@@ -36,7 +36,18 @@ pub enum Sitting {
     },
     Search {
         query: String,
+        open: Vec<String>,
     },
+}
+
+/// How much of a long back is shown before More.
+const BACK_PREVIEW: usize = 160;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackFold {
+    Whole(String),
+    Folded(String),
+    Open(String),
 }
 
 impl Sitting {
@@ -78,8 +89,18 @@ impl Sitting {
     }
 
     pub fn set_query(&mut self, value: String) {
-        if let Self::Search { query } = self {
+        if let Self::Search { query, .. } = self {
             *query = value;
+        }
+    }
+
+    pub fn toggle_open(&mut self, key: String) {
+        if let Self::Search { open, .. } = self {
+            if let Some(at) = open.iter().position(|item| item == &key) {
+                open.remove(at);
+            } else {
+                open.push(key);
+            }
         }
     }
 
@@ -118,6 +139,29 @@ impl Sitting {
 
 pub fn matched(cards: &[ListedCard], filter: GradePick) -> usize {
     cards.iter().filter(|card| keep(card, filter)).count()
+}
+
+pub fn card_key(card: &ListedCard) -> String {
+    format!("{}\u{1}{}\u{1}{}", card.root, card.deck, card.prompt)
+}
+
+/// A short back is the whole text. A long back is a wrapped preview until it is opened.
+pub fn fold_back(answer: &str, open: bool) -> BackFold {
+    if answer.chars().count() <= BACK_PREVIEW {
+        return BackFold::Whole(answer.to_string());
+    }
+    if open {
+        return BackFold::Open(answer.to_string());
+    }
+    let head: Vec<char> = answer.chars().take(BACK_PREVIEW).collect();
+    let cut = head
+        .iter()
+        .rposition(|glyph| glyph.is_whitespace())
+        .filter(|at| *at > BACK_PREVIEW / 2)
+        .unwrap_or(head.len());
+    let mut shown: String = head.into_iter().take(cut).collect();
+    shown.push('…');
+    BackFold::Folded(shown)
 }
 
 pub fn search<'a>(cards: &'a [ListedCard], query: &str) -> Vec<&'a ListedCard> {
@@ -271,5 +315,19 @@ mod tests {
         assert!(select(&cards, GradePick::Any, "", "4", "").is_err());
         assert!(select(&cards, GradePick::Any, "", "", "4").is_err());
         assert!(select(&cards, GradePick::Any, "0", "", "").is_err());
+    }
+
+    #[test]
+    fn a_long_back_folds_until_more_is_opened() {
+        let short = "The capital is Paris.";
+        assert_eq!(fold_back(short, false), BackFold::Whole(short.into()));
+        let long = "word ".repeat(80);
+        let folded = fold_back(&long, false);
+        let BackFold::Folded(shown) = folded else {
+            panic!("expected a folded back, got {folded:?}");
+        };
+        assert!(shown.ends_with('…'));
+        assert!(shown.chars().count() < long.chars().count());
+        assert_eq!(fold_back(&long, true), BackFold::Open(long));
     }
 }
