@@ -98,12 +98,9 @@ pub struct Review {
     loaded_root: Option<String>,
     hold_faces: Vec<Face>,
     hold_study: Option<Loaded>,
+    side: Vec<Loaded>,
     gaps_armed: bool,
     shown_written: bool,
-    pending_back: Option<String>,
-    today_counts: Vec<(String, u32)>,
-    today_day: Option<String>,
-    today_bad: bool,
 }
 
 impl Review {
@@ -117,12 +114,9 @@ impl Review {
             loaded_root: None,
             hold_faces: Vec::new(),
             hold_study: None,
+            side: Vec::new(),
             gaps_armed: false,
             shown_written: false,
-            pending_back: None,
-            today_counts: Vec::new(),
-            today_day: None,
-            today_bad: false,
         }
     }
 
@@ -130,21 +124,25 @@ impl Review {
         if let Some(id) = requested.filter(|id| !id.is_empty()) {
             return Some(id.to_string());
         }
-        let mut names = Vec::new();
-        let entries = std::fs::read_dir(data_dir.join("roots")).ok()?;
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if !kind.is_dir() {
-                continue;
-            }
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            names.push(name);
-        }
+        let mut names = root_ids(data_dir);
         if names.len() == 1 { names.pop() } else { None }
+    }
+
+    pub fn load_for_study(&mut self, data_dir: &Path, chosen: Option<&str>) {
+        if let Some(id) = chosen.filter(|id| !id.is_empty()) {
+            if self.load(data_dir, id) {
+                return;
+            }
+        }
+        let mut names = root_ids(data_dir);
+        names.sort();
+        for id in names {
+            if self.load(data_dir, &id) {
+                return;
+            }
+        }
+        self.data_dir = Some(data_dir.to_path_buf());
+        self.fill_side();
     }
 
     pub fn load(&mut self, data_dir: &Path, root_id: &str) -> bool {
@@ -178,11 +176,7 @@ impl Review {
                     adopted.set_root(root_id);
                     self.hold = adopted;
                 }
-                let (day, counts, bad) = read_new_today(&root_dir.join("new_today.json"));
-                self.today_day = day;
-                self.today_counts = counts;
-                self.today_bad = bad;
-                self.pending_back = None;
+                self.fill_side();
                 true
             }
             None => {
@@ -197,120 +191,81 @@ impl Review {
         if let Some(open) = &self.open {
             return Tick::Hold(view_card(open));
         }
-        let Some(minute) = local_minute(now, offset) else {
+        if local_minute(now, offset).is_none() {
             return Tick::Wait;
-        };
-        let decision = {
-            let Some(loaded) = self.session.as_ref() else {
-                return Tick::Wait;
-            };
-            let clocks = loaded.session.clocks();
-            let fresh = pick_fresh(
-                &loaded.fresh,
-                minute,
-                &self.pending_back,
-                &clocks,
-                &self.today_counts,
-                self.today_day.as_deref(),
-                now,
-                offset,
-            );
-            if let Some(face) = fresh {
-                Some((face, true))
-            } else {
-                let mut unseen = Vec::new();
-                for item in &loaded.fresh {
-                    if !unseen.iter().any(|name: &String| name == &item.face.deck) {
-                        unseen.push(item.face.deck.clone());
-                    }
-                }
-                loaded
-                    .session
-                    .pick_loop(session::Unix::new(now), minute, |name| {
-                        unseen.iter().any(|deck| deck == name)
-                    })
-                    .and_then(|picked| {
-                        loaded
-                            .faces
-                            .iter()
-                            .find(|face| {
-                                face.deck == picked.deck.as_str()
-                                    && face.guid == picked.guid.as_str()
-                                    && face.ord == picked.ord.get()
-                            })
-                            .cloned()
-                            .map(|face| (face, false))
-                    })
-            }
-        };
-        let Some((face, fresh)) = decision else {
-            return Tick::Wait;
-        };
-        if fresh {
-            let mate = self.session.as_ref().is_some_and(|loaded| {
-                loaded
-                    .fresh
-                    .iter()
-                    .any(|item| item.face.guid == face.guid && item.face.ord != face.ord)
-            });
-            if face.ord == 0 && mate {
-                self.pending_back = Some(face.guid.clone());
-            } else if face.ord == 1 {
-                self.pending_back = None;
-            }
-            self.note_new(&face.deck, now, offset);
-            if let Some(loaded) = self.session.as_ref() {
-                let _ = write_new_today(
-                    &loaded.dir,
-                    self.today_day.as_deref().unwrap_or(""),
-                    &self.today_counts,
-                );
-            }
         }
-        let mut open = OpenCard::from_face(face);
-        open.fresh = fresh;
+        let Some(best) = self.best_candidate(now, offset) else {
+            return Tick::Wait;
+        };
+        if best.fresh {
+            self.record_fresh(&best.root_id, &best.face, now, offset);
+        }
+        let mut open = OpenCard::from_face(best.root_id, best.face);
+        open.fresh = best.fresh;
         let card = view_card(&open);
         self.open = Some(open);
         Tick::Open(card)
     }
 
-    fn note_new(&mut self, deck: &str, now: i64, offset: i64) {
-        let day = civil_day(now, offset);
-        if self.today_day.as_deref() != Some(day.as_str()) {
-            self.today_counts.clear();
-            self.today_day = Some(day);
+    fn best_candidate(&self, now: i64, offset: i64) -> Option<Candidate> {
+        let mut best = None;
+        if let Some(loaded) = &self.session {
+            offer(&mut best, one_candidate(loaded, now, offset));
         }
-        if let Some(slot) = self.today_counts.iter_mut().find(|(name, _)| name == deck) {
-            slot.1 = slot.1.saturating_add(1);
-        } else {
-            self.today_counts.push((deck.to_string(), 1));
+        for loaded in &self.side {
+            offer(&mut best, one_candidate(loaded, now, offset));
         }
-        self.today_bad = false;
+        best
+    }
+
+    fn record_fresh(&mut self, root_id: &str, face: &Face, now: i64, offset: i64) {
+        let Some(loaded) = self.library_mut(root_id) else {
+            return;
+        };
+        let mate = loaded
+            .fresh
+            .iter()
+            .any(|item| item.face.guid == face.guid && item.face.ord != face.ord);
+        if face.ord == 0 && mate {
+            loaded.pending_back = Some(face.guid.clone());
+        } else if face.ord == 1 {
+            loaded.pending_back = None;
+        }
+        note_new(loaded, &face.deck, now, offset);
+        let day = loaded.today_day.clone().unwrap_or_default();
+        let counts = loaded.today_counts.clone();
+        let dir = loaded.dir.clone();
+        let _ = write_new_today(&dir, &day, &counts);
     }
 
     fn roll_day(&mut self, now: i64, offset: i64) {
         let day = civil_day(now, offset);
-        if self
-            .today_day
-            .as_ref()
-            .is_some_and(|stored| stored.as_str() > day.as_str())
-        {
-            self.today_bad = true;
-            self.today_counts.clear();
-            self.today_day = None;
-            return;
+        if let Some(loaded) = self.session.as_mut() {
+            roll_loaded(loaded, &day);
         }
-        if self.today_day.as_deref() == Some(day.as_str()) {
-            return;
+        for loaded in &mut self.side {
+            roll_loaded(loaded, &day);
         }
-        if self.today_day.is_some() {
-            self.today_counts.clear();
-            self.pending_back = None;
-            self.today_day = Some(day.clone());
-            if let Some(loaded) = self.session.as_ref() {
-                let _ = write_new_today(&loaded.dir, &day, &[]);
+    }
+
+    fn fill_side(&mut self) {
+        let Some(data) = self.data_dir.clone() else {
+            return;
+        };
+        let desk = self.session.as_ref().map(|loaded| loaded.id.clone());
+        let held = self.hold_study.as_ref().map(|loaded| loaded.id.clone());
+        let mut side = Vec::new();
+        for name in root_ids(&data) {
+            if desk.as_deref() == Some(name.as_str()) || held.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            let dir = data.join("roots").join(&name);
+            let defers = crate::pause::load(&dir).defers().to_vec();
+            if let Some(loaded) = load_state(&data, &name, &defers) {
+                side.push(loaded);
             }
         }
+        self.side = side;
     }
 
     pub fn reveal(&mut self) -> Option<Card> {
@@ -613,27 +568,24 @@ impl Review {
             return true;
         }
         self.roll_day(now, offset);
-        let Some((face, fresh, dir, mate)) = self.next_study(deck) else {
+        let Some((face, fresh)) = self.next_study(deck) else {
             return false;
         };
+        let root = self
+            .session
+            .as_ref()
+            .map(|loaded| loaded.id.clone())
+            .unwrap_or_default();
         if fresh {
-            if face.ord == 0 && mate {
-                self.pending_back = Some(face.guid.clone());
-            } else if face.ord == 1 {
-                self.pending_back = None;
-            }
-            self.note_new(&face.deck, now, offset);
-            let day = self.today_day.clone().unwrap_or_default();
-            let counts = self.today_counts.clone();
-            let _ = write_new_today(&dir, &day, &counts);
+            self.record_fresh(&root, &face, now, offset);
         }
-        let mut open = OpenCard::from_face(face);
+        let mut open = OpenCard::from_face(root, face);
         open.fresh = fresh;
         self.open = Some(open);
         true
     }
 
-    fn next_study(&self, deck: Option<&str>) -> Option<(Face, bool, PathBuf, bool)> {
+    fn next_study(&self, deck: Option<&str>) -> Option<(Face, bool)> {
         let loaded = self.session.as_ref()?;
         let mut waiting: Option<&Face> = None;
         let mut due: Option<&Face> = None;
@@ -659,11 +611,7 @@ impl Review {
             .fresh
             .iter()
             .any(|item| item.face.guid == face.guid && item.face.ord == face.ord);
-        let mate = loaded
-            .fresh
-            .iter()
-            .any(|item| item.face.guid == face.guid && item.face.ord != face.ord);
-        Some((face, fresh, loaded.dir.clone(), mate))
+        Some((face, fresh))
     }
 
     pub fn review_now(&mut self, now: i64) -> Act {
@@ -809,7 +757,13 @@ impl Review {
                 self.hold = crate::pause::skip_entry(&self.hold);
                 continue;
             };
-            self.open = Some(OpenCard::from_face(face));
+            let root = self
+                .hold
+                .root_id()
+                .or(self.loaded_root.as_deref())
+                .unwrap_or("")
+                .to_string();
+            self.open = Some(OpenCard::from_face(root, face));
             return true;
         }
     }
@@ -941,18 +895,41 @@ impl Review {
 
     fn study(&self) -> Option<&Loaded> {
         if self.draining() && self.hold.root_id() != self.loaded_root.as_deref() {
-            self.hold_study.as_ref()
-        } else {
-            self.session.as_ref()
+            return self.hold_study.as_ref();
         }
+        if let Some(id) = self.open.as_ref().map(|card| card.root.as_str()) {
+            if let Some(loaded) = self.library(id) {
+                return Some(loaded);
+            }
+        }
+        self.session.as_ref()
     }
 
     fn study_mut(&mut self) -> Option<&mut Loaded> {
         if self.draining() && self.hold.root_id() != self.loaded_root.as_deref() {
-            self.hold_study.as_mut()
-        } else {
-            self.session.as_mut()
+            return self.hold_study.as_mut();
         }
+        let id = self.open.as_ref().map(|card| card.root.clone());
+        if let Some(id) = id {
+            if self.library(&id).is_some() {
+                return self.library_mut(&id);
+            }
+        }
+        self.session.as_mut()
+    }
+
+    fn library(&self, id: &str) -> Option<&Loaded> {
+        if self.session.as_ref().is_some_and(|loaded| loaded.id == id) {
+            return self.session.as_ref();
+        }
+        self.side.iter().find(|loaded| loaded.id == id)
+    }
+
+    fn library_mut(&mut self, id: &str) -> Option<&mut Loaded> {
+        if self.session.as_ref().is_some_and(|loaded| loaded.id == id) {
+            return self.session.as_mut();
+        }
+        self.side.iter_mut().find(|loaded| loaded.id == id)
     }
 
     fn row_flags(&self) -> Vec<bool> {
@@ -992,6 +969,7 @@ impl Review {
 }
 
 struct OpenCard {
+    root: String,
     deck: String,
     guid: String,
     ord: i64,
@@ -1018,7 +996,7 @@ enum OpenBody {
 }
 
 impl OpenCard {
-    fn from_face(face: Face) -> Self {
+    fn from_face(root: String, face: Face) -> Self {
         let body = match face.body {
             FaceBody::Sides { prompt, answer } => OpenBody::Prompt { prompt, answer },
             FaceBody::Choice {
@@ -1033,6 +1011,7 @@ impl OpenCard {
             },
         };
         Self {
+            root,
             deck: face.deck,
             guid: face.guid,
             ord: face.ord,
@@ -1071,6 +1050,7 @@ struct Fresh {
 }
 
 struct Loaded {
+    id: String,
     root: retention_popup::Root,
     dir: PathBuf,
     session: session::Session,
@@ -1078,6 +1058,10 @@ struct Loaded {
     fresh: Vec<Fresh>,
     rows: Vec<retention_popup::MemoryRow>,
     decks: Vec<String>,
+    pending_back: Option<String>,
+    today_counts: Vec<(String, u32)>,
+    today_day: Option<String>,
+    today_bad: bool,
 }
 
 impl Loaded {
@@ -1227,7 +1211,9 @@ fn load_state(data_dir: &Path, root_id: &str, defers: &[crate::pause::Defer]) ->
     let deck_rules = read_decks(&dir, &root_text)?;
     let shown = read_shown(&dir.join("shown.json"))?;
     let built = assemble(&notes, &rows, &deck_rules, &shown, defers)?;
+    let (today_day, today_counts, today_bad) = read_new_today(&dir.join("new_today.json"));
     Some(Loaded {
+        id: root_id.to_string(),
         root,
         dir,
         session: built.session,
@@ -1235,6 +1221,10 @@ fn load_state(data_dir: &Path, root_id: &str, defers: &[crate::pause::Defer]) ->
         fresh: built.fresh,
         rows,
         decks: built.decks,
+        pending_back: None,
+        today_counts,
+        today_day,
+        today_bad,
     })
 }
 
@@ -1693,11 +1683,16 @@ impl Review {
         at: i64,
         offset: i64,
     ) -> Option<bool> {
-        let pending = pending_on(at, offset, self.today_day.as_deref(), &self.pending_back);
+        let pending = pending_on(
+            at,
+            offset,
+            loaded.today_day.as_deref(),
+            &loaded.pending_back,
+        );
         let needed = places_needed(item, &loaded.fresh, pending)?;
         let count = count_of(
-            &self.today_counts,
-            self.today_day.as_deref(),
+            &loaded.today_counts,
+            loaded.today_day.as_deref(),
             &clock.name,
             at,
             offset,
@@ -1775,6 +1770,146 @@ fn next_midnight(unix: i64, offset: i64) -> i64 {
         .saturating_sub(sec)
         .saturating_add(day)
         .saturating_sub(offset)
+}
+
+struct Candidate {
+    root_id: String,
+    due_unix: i64,
+    fresh: bool,
+    face: Face,
+}
+
+fn root_ids(data_dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let Ok(entries) = std::fs::read_dir(data_dir.join("roots")) else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        names.push(name);
+    }
+    names
+}
+
+fn one_candidate(loaded: &Loaded, now: i64, offset: i64) -> Option<Candidate> {
+    let minute = local_minute(now, offset)?;
+    let clocks = loaded.session.clocks();
+    if let Some(face) = pick_fresh(
+        &loaded.fresh,
+        minute,
+        &loaded.pending_back,
+        &clocks,
+        &loaded.today_counts,
+        loaded.today_day.as_deref(),
+        now,
+        offset,
+    ) {
+        return Some(Candidate {
+            root_id: loaded.id.clone(),
+            due_unix: now,
+            fresh: true,
+            face,
+        });
+    }
+    let mut unseen = Vec::new();
+    for item in &loaded.fresh {
+        if !unseen.iter().any(|name: &String| name == &item.face.deck) {
+            unseen.push(item.face.deck.clone());
+        }
+    }
+    let picked = loaded
+        .session
+        .pick_loop(session::Unix::new(now), minute, |name| {
+            unseen.iter().any(|deck| deck == name)
+        })?;
+    let face = loaded
+        .faces
+        .iter()
+        .find(|face| {
+            face.deck == picked.deck.as_str()
+                && face.guid == picked.guid.as_str()
+                && face.ord == picked.ord.get()
+        })?
+        .clone();
+    Some(Candidate {
+        root_id: loaded.id.clone(),
+        due_unix: picked.due_unix.get(),
+        fresh: false,
+        face,
+    })
+}
+
+fn offer(best: &mut Option<Candidate>, next: Option<Candidate>) {
+    let Some(next) = next else {
+        return;
+    };
+    let replace = match best {
+        None => true,
+        Some(have) => {
+            (
+                next.due_unix,
+                next.root_id.as_str(),
+                next.face.guid.as_str(),
+                next.face.ord,
+            ) < (
+                have.due_unix,
+                have.root_id.as_str(),
+                have.face.guid.as_str(),
+                have.face.ord,
+            )
+        }
+    };
+    if replace {
+        *best = Some(next);
+    }
+}
+
+fn note_new(loaded: &mut Loaded, deck: &str, now: i64, offset: i64) {
+    let day = civil_day(now, offset);
+    if loaded.today_day.as_deref() != Some(day.as_str()) {
+        loaded.today_counts.clear();
+        loaded.today_day = Some(day);
+    }
+    if let Some(slot) = loaded
+        .today_counts
+        .iter_mut()
+        .find(|(name, _)| name == deck)
+    {
+        slot.1 = slot.1.saturating_add(1);
+    } else {
+        loaded.today_counts.push((deck.to_string(), 1));
+    }
+    loaded.today_bad = false;
+}
+
+fn roll_loaded(loaded: &mut Loaded, day: &str) {
+    if loaded
+        .today_day
+        .as_ref()
+        .is_some_and(|stored| stored.as_str() > day)
+    {
+        loaded.today_bad = true;
+        loaded.today_counts.clear();
+        loaded.today_day = None;
+        return;
+    }
+    if loaded.today_day.as_deref() == Some(day) {
+        return;
+    }
+    if loaded.today_day.is_some() {
+        loaded.today_counts.clear();
+        loaded.pending_back = None;
+        loaded.today_day = Some(day.to_string());
+        let _ = write_new_today(&loaded.dir, day, &[]);
+    }
 }
 
 fn pick_fresh(
@@ -2449,6 +2584,98 @@ luego\tlater\tbetaGuid00001
         let text = std::fs::read_to_string(dir.join("roots/fixture/shown.json")).unwrap();
         assert_eq!(allowed_for(&text, "Alpha"), NOW + 45 * 60);
         assert_eq!(allowed_for(&text, "Beta"), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_libraries_due_together_open_one_then_the_other() {
+        let notes = |prompt: &str, guid: &str| {
+            format!(
+                "\
+#separator:Tab
+#html:false
+#notetype:Basic
+#deck:Words
+#columns:Front\tBack\tguid
+#guid column:3
+{prompt}\tanswer\t{guid}
+"
+            )
+        };
+        let dir = scratch();
+        for (id, prompt, guid) in [
+            ("alpha", "alpha", "alphaGuid0001"),
+            ("beta", "beta", "betaGuid00001"),
+        ] {
+            let root = retention_popup::open_root(&dir, id).unwrap();
+            retention_popup::import_text(&root, &notes(prompt, guid)).unwrap();
+            run_all_day(&dir.join("roots").join(id));
+            std::fs::write(dir.join("roots").join(id).join("root.json"), ROOT_SECONDS).unwrap();
+            remember(&dir, id, guid, 0);
+        }
+        let mut review = Review::new();
+        assert!(review.load(&dir, "beta"));
+        let first = match review.tick(NOW, 0) {
+            Tick::Open(Card::Prompt { text }) => text,
+            other => panic!("{other:?}"),
+        };
+        assert!(first == "alpha" || first == "beta");
+        assert_eq!(review.grade(Grade::Good, NOW), Save::Done);
+        let pending = if first == "alpha" { "beta" } else { "alpha" };
+        let rows =
+            retention_popup::memory_rows(&retention_popup::open_root(&dir, pending).unwrap())
+                .unwrap();
+        assert_eq!(rows[0].due_unix, 1);
+        let second = match review.tick(NOW, 0) {
+            Tick::Open(Card::Prompt { text }) => text,
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(first, second);
+        assert!(second == "alpha" || second == "beta");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_libraries_with_no_desk_open_one_then_the_other_and_pause() {
+        let notes = |prompt: &str, guid: &str| {
+            format!(
+                "\
+#separator:Tab
+#html:false
+#notetype:Basic
+#deck:Words
+#columns:Front\tBack\tguid
+#guid column:3
+{prompt}\tanswer\t{guid}
+"
+            )
+        };
+        let dir = scratch();
+        for (id, prompt, guid) in [
+            ("alpha", "alpha", "alphaGuid0001"),
+            ("beta", "beta", "betaGuid00001"),
+        ] {
+            let root = retention_popup::open_root(&dir, id).unwrap();
+            retention_popup::import_text(&root, &notes(prompt, guid)).unwrap();
+            run_all_day(&dir.join("roots").join(id));
+            std::fs::write(dir.join("roots").join(id).join("root.json"), ROOT_SECONDS).unwrap();
+            remember(&dir, id, guid, 0);
+        }
+        let mut review = Review::new();
+        review.load_for_study(&dir, None);
+        let first = match review.tick(NOW, 0) {
+            Tick::Open(Card::Prompt { text }) => text,
+            other => panic!("{other:?}"),
+        };
+        assert!(first == "alpha" || first == "beta");
+        assert_eq!(review.grade(Grade::Good, NOW), Save::Done);
+        let second = match review.tick(NOW, 0) {
+            Tick::Open(Card::Prompt { text }) => text,
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(first, second);
+        assert!(review.pause(NOW).saved);
+        assert!(matches!(review.on_tick(NOW, 0), TickGate::Close));
         let _ = std::fs::remove_dir_all(dir);
     }
 
