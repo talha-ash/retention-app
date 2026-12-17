@@ -167,10 +167,29 @@ struct App {
     editor: editor::Editor,
     desk: desk::Desk<iced::window::Id>,
     popup_id: Option<iced::window::Id>,
+    closing_popup: Option<iced::window::Id>,
     tray: tray::TrayHandle,
     opened_at: Option<Instant>,
     shown_at: Instant,
     smoke_time: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pane {
+    Card,
+    Desk,
+}
+
+fn pane_for(
+    id: iced::window::Id,
+    popup: Option<iced::window::Id>,
+    closing: Option<iced::window::Id>,
+) -> Pane {
+    if popup == Some(id) || closing == Some(id) {
+        Pane::Card
+    } else {
+        Pane::Desk
+    }
 }
 
 fn corner_anchor(corner: review::Corner) -> Anchor {
@@ -260,6 +279,7 @@ impl App {
             editor,
             desk: desk::Desk::absent(),
             popup_id: None,
+            closing_popup: None,
             tray,
             opened_at: None,
             shown_at: Instant::now(),
@@ -476,7 +496,10 @@ impl App {
                 self.sync_pause(act, now)
             }
             Message::CloseRequested(id) => {
-                if self.popup_id == Some(id) {
+                if self.closing_popup == Some(id) {
+                    self.closing_popup = None;
+                    Task::none()
+                } else if self.popup_id == Some(id) {
                     self.dismiss()
                 } else {
                     self.apply_desk(desk::DeskInput::Close(id))
@@ -542,7 +565,10 @@ impl App {
 
     fn after_save(&mut self, saved: review::Save) -> Task<Message> {
         match saved {
-            review::Save::Done => self.dismiss(),
+            review::Save::Done => {
+                self.review.dismiss();
+                self.open_due()
+            }
             review::Save::MemoryOnly | review::Save::Held => Task::none(),
         }
     }
@@ -604,14 +630,18 @@ impl App {
 
     fn close_popup(&mut self) -> Task<Message> {
         self.opened_at = None;
-        match self.popup_id.take() {
-            Some(id) => Task::done(Message::RemoveWindow(id)),
-            None => Task::none(),
-        }
+        let Some(id) = self.popup_id.take() else {
+            return Task::none();
+        };
+        self.closing_popup = Some(id);
+        Task::done(Message::RemoveWindow(id))
     }
 
     fn view(&self, id: iced::window::Id) -> Element<'_, Message> {
-        if self.popup_id == Some(id) {
+        if pane_for(id, self.popup_id, self.closing_popup) == Pane::Card {
+            if self.review.card().is_none() {
+                return Space::new().width(Length::Fill).height(Length::Fill).into();
+            }
             let time = self
                 .opened_at
                 .map(|opened| opened.elapsed().as_secs_f32())
@@ -2079,6 +2109,15 @@ fn percent_decode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closing_card_stays_a_card_until_the_window_is_gone() {
+        let card = iced::window::Id::unique();
+        let desk = iced::window::Id::unique();
+        assert_eq!(pane_for(card, Some(card), None), Pane::Card);
+        assert_eq!(pane_for(card, None, Some(card)), Pane::Card);
+        assert_eq!(pane_for(desk, None, Some(card)), Pane::Desk);
+    }
 
     #[test]
     fn closing_the_window_reaches_the_desk() {
