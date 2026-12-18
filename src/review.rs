@@ -1078,6 +1078,7 @@ struct Loaded {
     fresh: Vec<Fresh>,
     rows: Vec<retention_popup::MemoryRow>,
     decks: Vec<String>,
+    deck_rules: Vec<retention_popup::DeckRecord>,
     pending_back: Option<String>,
     today_counts: Vec<(String, u32)>,
     today_day: Option<String>,
@@ -1241,6 +1242,7 @@ fn load_state(data_dir: &Path, root_id: &str, defers: &[crate::pause::Defer]) ->
         fresh: built.fresh,
         rows,
         decks: built.decks,
+        deck_rules,
         pending_back: None,
         today_counts,
         today_day,
@@ -1705,6 +1707,89 @@ impl Review {
         });
         items.truncate(4);
         items
+    }
+
+    pub fn deck_reports(&self, now: i64, offset: i64) -> Vec<crate::status::DeckReport> {
+        let mut reports = Vec::new();
+        for loaded in self.session.iter().chain(self.side.iter()) {
+            for rule in &loaded.deck_rules {
+                reports.push(self.one_report(loaded, rule, now, offset));
+            }
+        }
+        reports
+    }
+
+    fn one_report(
+        &self,
+        loaded: &Loaded,
+        rule: &retention_popup::DeckRecord,
+        now: i64,
+        offset: i64,
+    ) -> crate::status::DeckReport {
+        let schedule = &rule.schedule;
+        let mut report = crate::status::DeckReport {
+            root: loaded.id.clone(),
+            name: rule.name.clone(),
+            on: schedule.on,
+            start_min: schedule.start,
+            end_min: schedule.end,
+            gap_min: schedule.gap,
+            next_in: None,
+            new_today: 0,
+            cards: 0,
+            unseen: 0,
+            again: 0,
+            hard: 0,
+            good: 0,
+            easy: 0,
+        };
+        if !schedule.on {
+            return report;
+        }
+        report.next_in = self
+            .deck_next(loaded, &rule.name, now, offset)
+            .map(|at| at.saturating_sub(now).max(0));
+        report.new_today = count_of(
+            &loaded.today_counts,
+            loaded.today_day.as_deref(),
+            &rule.name,
+            now,
+            offset,
+        );
+        for face in loaded.faces.iter().filter(|face| face.deck == rule.name) {
+            report.cards += 1;
+            match grade_of(&loaded.rows, &face.guid, face.ord) {
+                Some(Grade::Again) => report.again += 1,
+                Some(Grade::Hard) => report.hard += 1,
+                Some(Grade::Good) => report.good += 1,
+                Some(Grade::Easy) => report.easy += 1,
+                None => {}
+            }
+        }
+        report.unseen = loaded
+            .fresh
+            .iter()
+            .filter(|item| item.face.deck == rule.name)
+            .count() as u32;
+        report
+    }
+
+    fn deck_next(&self, loaded: &Loaded, name: &str, now: i64, offset: i64) -> Option<i64> {
+        let clock = loaded
+            .session
+            .clocks()
+            .into_iter()
+            .find(|clock| clock.name == name)?;
+        let has_unseen = loaded.fresh.iter().any(|item| item.face.deck == clock.name);
+        if has_unseen {
+            self.fresh_show(loaded, &clock, now, offset)
+                .map(|(_, _, at)| at)
+        } else {
+            loaded
+                .session
+                .loop_show(&clock.name, now, offset)
+                .map(|show| show.at.get())
+        }
     }
 
     fn fresh_show(
@@ -2334,6 +2419,57 @@ ahora\tnow\talphaGuid0001
                 ],
             }
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deck_reports_shows_a_due_deck_and_an_off_deck() {
+        let on_notes = "\
+#separator:Tab
+#html:false
+#notetype:Basic
+#deck:Live
+#columns:Front\tBack\tguid
+#guid column:3
+ahora\tnow\tliveGuid000001
+";
+        let off_notes = "\
+#separator:Tab
+#html:false
+#notetype:Basic
+#deck:Shelf
+#columns:Front\tBack\tguid
+#guid column:3
+later\tlater\tshelfGuid00001
+";
+        let decks = r#"[{"name":"Live","schedule":{"on":true,"start":0,"end":1440,"gap":1}},{"name":"Shelf","schedule":{"on":false,"start":0,"end":1440,"gap":1}}]"#;
+        let dir = import("fixture", on_notes, ROOT_SECONDS, Some(decks));
+        let root = retention_popup::open_root(&dir, "fixture").unwrap();
+        retention_popup::import_text(&root, off_notes).unwrap();
+        retention_popup::write_memory_row(
+            &root,
+            &retention_popup::MemoryRow {
+                guid: "liveGuid000001".into(),
+                ord: 0,
+                stability: 1.0,
+                difficulty: 1.0,
+                stability_fast: 1.0,
+                due_unix: NOW,
+                opened_unix: 0,
+                grade: 3,
+            },
+        )
+        .unwrap();
+        std::fs::write(dir.join("roots/fixture/decks.json"), decks).unwrap();
+        let mut review = Review::new();
+        assert!(review.load(&dir, "fixture"));
+        let reports = review.deck_reports(NOW, 0);
+        let live = reports.iter().find(|item| item.name == "Live").unwrap();
+        assert!(live.on);
+        assert_eq!(live.next_in, Some(0));
+        let shelf = reports.iter().find(|item| item.name == "Shelf").unwrap();
+        assert!(!shelf.on);
+        assert_eq!(shelf.next_in, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

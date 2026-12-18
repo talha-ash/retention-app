@@ -20,6 +20,7 @@ pub enum TrayEvent {
     ShowTomorrow,
     AskNow,
     Search,
+    DeckStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,6 +201,7 @@ impl Tray for RetentionTray {
         items.push(item("Open", TrayEvent::Open));
         items.push(item("Ask now", TrayEvent::AskNow));
         items.push(item("Search", TrayEvent::Search));
+        items.push(item("Deck status", TrayEvent::DeckStatus));
         match &self.face {
             Face::Running { .. } => items.push(item("Pause", TrayEvent::Pause)),
             Face::Paused => items.push(item("Resume", TrayEvent::Resume)),
@@ -401,11 +403,12 @@ mod tests {
         assert_eq!(tray.tool_tip().description, "Cards are paused");
         assert_eq!(
             activate_labels(&mut tray),
-            vec!["Open", "Ask now", "Search", "Resume", "Quit"]
+            vec!["Open", "Ask now", "Search", "Deck status", "Resume", "Quit"]
         );
         assert_eq!(rx.try_recv(), Ok(TrayEvent::Open));
         assert_eq!(rx.try_recv(), Ok(TrayEvent::AskNow));
         assert_eq!(rx.try_recv(), Ok(TrayEvent::Search));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::DeckStatus));
         assert_eq!(rx.try_recv(), Ok(TrayEvent::Resume));
         assert_eq!(rx.try_recv(), Ok(TrayEvent::Quit));
 
@@ -421,6 +424,7 @@ mod tests {
                 "Open",
                 "Ask now",
                 "Search",
+                "Deck status",
                 "Review 2 cards from fixture now",
                 "Show 2 cards from fixture tomorrow without changing how well they are remembered",
                 "Pause",
@@ -430,6 +434,7 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(TrayEvent::Open));
         assert_eq!(rx.try_recv(), Ok(TrayEvent::AskNow));
         assert_eq!(rx.try_recv(), Ok(TrayEvent::Search));
+        assert_eq!(rx.try_recv(), Ok(TrayEvent::DeckStatus));
         assert_eq!(rx.try_recv(), Ok(TrayEvent::ReviewNow));
         assert_eq!(rx.try_recv(), Ok(TrayEvent::ShowTomorrow));
         assert_eq!(rx.try_recv(), Ok(TrayEvent::Pause));
@@ -447,7 +452,7 @@ mod tests {
         let status = 1;
         let cards_or_empty = if cards.is_empty() { 1 } else { cards.len() };
         let separator = 1;
-        let actions = 5;
+        let actions = 6;
         assert_eq!(menu.len(), status + cards_or_empty + separator + actions);
         let mut next = 0;
         assert_disabled(tray, rx, &menu[next], "Coming Card Status");
@@ -468,6 +473,8 @@ mod tests {
         assert_enabled(tray, rx, &menu[next], "Ask now", TrayEvent::AskNow);
         next += 1;
         assert_enabled(tray, rx, &menu[next], "Search", TrayEvent::Search);
+        next += 1;
+        assert_enabled(tray, rx, &menu[next], "Deck status", TrayEvent::DeckStatus);
         next += 1;
         assert_enabled(tray, rx, &menu[next], "Pause", TrayEvent::Pause);
         next += 1;

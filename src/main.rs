@@ -10,6 +10,7 @@ mod pause;
 mod review;
 mod session;
 mod smoke;
+mod status;
 mod tray;
 
 use std::path::{Path, PathBuf};
@@ -262,6 +263,9 @@ enum Message {
     AskClose,
     AskQuery(String),
     AskMore(String),
+    DeckQuery(String),
+    DeckSelect { root: String, name: String },
+    DeckBack,
     Opened(iced::window::Id),
     CloseRequested(iced::window::Id),
     Boot,
@@ -523,6 +527,9 @@ impl App {
                 query: String::new(),
                 open: Vec::new(),
             }),
+            Message::Tray(tray::TrayEvent::DeckStatus) => {
+                self.begin_sitting(ask::Sitting::Decks(status::View::new()))
+            }
             Message::AskCount(value) => {
                 self.ask_error.clear();
                 self.sitting.set_count(value);
@@ -549,6 +556,24 @@ impl App {
             }
             Message::AskMore(key) => {
                 self.sitting.toggle_open(key);
+                Task::none()
+            }
+            Message::DeckQuery(value) => {
+                if let ask::Sitting::Decks(view) = &mut self.sitting {
+                    view.set_query(value);
+                }
+                Task::none()
+            }
+            Message::DeckSelect { root, name } => {
+                if let ask::Sitting::Decks(view) = &mut self.sitting {
+                    view.select(root, name);
+                }
+                Task::none()
+            }
+            Message::DeckBack => {
+                if let ask::Sitting::Decks(view) = &mut self.sitting {
+                    view.back();
+                }
                 Task::none()
             }
             Message::AskStart => match self.sitting.start(&self.review.snapshot()) {
@@ -1472,6 +1497,18 @@ impl App {
             } => self.ask_form(count, from, to, *filter),
             ask::Sitting::Asking { cards, index, face } => asking_card(cards, *index, *face),
             ask::Sitting::Search { query, open } => self.search_list(query, open),
+            ask::Sitting::Decks(view) => {
+                let reports = self.review.deck_reports(unix_now(), self.offset);
+                let picked = view.selected.as_ref().and_then(|(root, name)| {
+                    reports
+                        .iter()
+                        .find(|item| &item.root == root && &item.name == name)
+                });
+                match picked {
+                    Some(report) => deck_detail(report),
+                    None => deck_list(&reports, &view.query),
+                }
+            }
         }
     }
 
@@ -1639,6 +1676,136 @@ impl App {
             }
         }
     }
+}
+
+fn deck_list<'a>(reports: &[status::DeckReport], query: &'a str) -> Element<'a, Message> {
+    let rows = status::listed(reports, query);
+    let mut list = Column::new().spacing(8).width(Length::Fill);
+    for report in &rows {
+        let shared = rows.iter().filter(|item| item.name == report.name).count() > 1;
+        list = list.push(deck_button(report, shared));
+    }
+    column![
+        ask_header("Decks"),
+        text_input("Search decks", query)
+            .on_input(Message::DeckQuery)
+            .padding(10)
+            .size(16)
+            .width(Length::Fill),
+        scrollable(list)
+            .spacing(8)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    ]
+    .spacing(12)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn deck_button(report: &status::DeckReport, shared: bool) -> Element<'static, Message> {
+    let title = if shared {
+        format!("{} · {}", report.name, report.root)
+    } else {
+        report.name.clone()
+    };
+    let body = column![
+        text(title)
+            .size(16)
+            .color(FG)
+            .width(Length::Fill)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        text(deck_line(report)).size(14).color(MUTED),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+    button(body)
+        .on_press(Message::DeckSelect {
+            root: report.root.clone(),
+            name: report.name.clone(),
+        })
+        .width(Length::Fill)
+        .padding([8, 12])
+        .style(|_, status| control_style(false, status, 12.0))
+        .into()
+}
+
+fn deck_line(report: &status::DeckReport) -> String {
+    if !report.on {
+        return "Off".into();
+    }
+    match report.next_in {
+        Some(secs) => wait_label(secs),
+        None => "No card coming".into(),
+    }
+}
+
+fn deck_detail(report: &status::DeckReport) -> Element<'static, Message> {
+    let mut status = Column::new().spacing(4).width(Length::Fill);
+    status = status.push(heading("Current status"));
+    status = status.push(status_line(if report.on { "On" } else { "Off" }));
+    status = status.push(status_line(format!(
+        "{}–{}",
+        clock(report.start_min),
+        clock(report.end_min)
+    )));
+    status = status.push(status_line(every(report.gap_min)));
+    status = status.push(status_line(next_card_line(report)));
+    status = status.push(status_line(format!("New today {}", report.new_today)));
+    let mut tally = Column::new().spacing(4).width(Length::Fill);
+    tally = tally.push(heading("Report"));
+    if report.on {
+        tally = tally.push(status_line(format!("Cards {}", report.cards)));
+        tally = tally.push(status_line(format!("New {}", report.unseen)));
+        tally = tally.push(status_line(format!("Again {}", report.again)));
+        tally = tally.push(status_line(format!("Hard {}", report.hard)));
+        tally = tally.push(status_line(format!("Good {}", report.good)));
+        tally = tally.push(status_line(format!("Easy {}", report.easy)));
+    } else {
+        tally = tally.push(status_line(
+            "This deck is off, so it is not showing cards.",
+        ));
+    }
+    column![
+        row![
+            text(report.name.clone())
+                .size(20)
+                .color(FG)
+                .width(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            back_button(),
+            close_button(),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center)
+        .width(Length::Fill),
+        scrollable(column![status, tally].spacing(16).width(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    ]
+    .spacing(12)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn next_card_line(report: &status::DeckReport) -> String {
+    match report.next_in {
+        Some(secs) => wait_label(secs),
+        None => "No card coming".into(),
+    }
+}
+
+fn status_line(value: impl Into<String>) -> Element<'static, Message> {
+    text(value.into()).size(16).color(FG).into()
+}
+
+fn back_button() -> Element<'static, Message> {
+    button(text("Back").size(14).color(FG))
+        .on_press(Message::DeckBack)
+        .padding([6, 10])
+        .style(|_, status| control_style(false, status, 8.0))
+        .into()
 }
 
 fn search_hit(hit: &ask::ListedCard, expanded: bool) -> Element<'static, Message> {
@@ -2310,6 +2477,26 @@ fn draft_row(
 fn clock(minutes: i64) -> String {
     let minutes = minutes.clamp(0, 1440);
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+fn wait_label(in_secs: i64) -> String {
+    if in_secs <= 0 {
+        return "due now".into();
+    }
+    let hours = in_secs / 3600;
+    let minutes = (in_secs % 3600) / 60;
+    let seconds = in_secs % 60;
+    if hours > 0 {
+        if minutes == 0 {
+            format!("{hours} hr")
+        } else {
+            format!("{hours} hr {minutes} min")
+        }
+    } else if seconds == 0 {
+        format!("{minutes} min")
+    } else {
+        format!("{minutes} min {seconds} sec")
+    }
 }
 
 fn every(minutes: i64) -> String {
