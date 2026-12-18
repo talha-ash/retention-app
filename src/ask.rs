@@ -45,6 +45,7 @@ pub enum Sitting {
         query: String,
         open: Vec<String>,
     },
+    Decks(crate::status::View),
 }
 
 /// How much of a long back is shown before More.
