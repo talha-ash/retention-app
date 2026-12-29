@@ -1671,34 +1671,33 @@ fn remaining(start_minute: i32, end_minute: i32, gap_secs: i64, now: i64, offset
 
 impl Review {
     fn coming(&self, now: i64, offset: i64) -> Vec<crate::tray::Coming> {
-        let Some(loaded) = &self.session else {
-            return Vec::new();
-        };
         let mut items = Vec::new();
-        for clock in loaded.session.clocks() {
-            let has_unseen = loaded.fresh.iter().any(|item| item.face.deck == clock.name);
-            let next = if has_unseen {
-                self.fresh_show(loaded, &clock, now, offset)
-            } else {
-                loaded
-                    .session
-                    .loop_show(&clock.name, now, offset)
-                    .map(|show| (show.guid, show.ord, show.at.get()))
-            };
-            let Some((guid, ord, at)) = next else {
-                continue;
-            };
-            let prompt = loaded
-                .faces
-                .iter()
-                .find(|face| face.guid == guid && face.ord == ord)
-                .map(|face| prompt_text(&face.body).to_string())
-                .unwrap_or_default();
-            items.push(crate::tray::Coming {
-                deck: clock.name,
-                prompt,
-                in_secs: at.saturating_sub(now).max(0),
-            });
+        for loaded in self.session.iter().chain(self.side.iter()) {
+            for clock in loaded.session.clocks() {
+                let has_unseen = loaded.fresh.iter().any(|item| item.face.deck == clock.name);
+                let next = if has_unseen {
+                    self.fresh_show(loaded, &clock, now, offset)
+                } else {
+                    loaded
+                        .session
+                        .loop_show(&clock.name, now, offset)
+                        .map(|show| (show.guid, show.ord, show.at.get()))
+                };
+                let Some((guid, ord, at)) = next else {
+                    continue;
+                };
+                let prompt = loaded
+                    .faces
+                    .iter()
+                    .find(|face| face.guid == guid && face.ord == ord)
+                    .map(|face| prompt_text(&face.body).to_string())
+                    .unwrap_or_default();
+                items.push(crate::tray::Coming {
+                    deck: clock.name,
+                    prompt,
+                    in_secs: at.saturating_sub(now).max(0),
+                });
+            }
         }
         items.sort_by(|left, right| {
             left.in_secs
@@ -2419,6 +2418,45 @@ ahora\tnow\talphaGuid0001
                 ],
             }
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tray_lists_coming_decks_from_every_library() {
+        let notes = |deck: &str, prompt: &str, guid: &str| {
+            format!(
+                "\
+#separator:Tab
+#html:false
+#notetype:Basic
+#deck:{deck}
+#columns:Front\tBack\tguid
+#guid column:3
+{prompt}\tanswer\t{guid}
+"
+            )
+        };
+        let dir = scratch();
+        for (id, deck, prompt, guid) in [
+            ("alpha", "Words", "alpha", "alphaGuid0001"),
+            ("beta", "Phrases", "beta", "betaGuid00001"),
+        ] {
+            let root = retention_popup::open_root(&dir, id).unwrap();
+            retention_popup::import_text(&root, &notes(deck, prompt, guid)).unwrap();
+            run_all_day(&dir.join("roots").join(id));
+            std::fs::write(dir.join("roots").join(id).join("root.json"), ROOT_SECONDS).unwrap();
+            remember(&dir, id, guid, 0);
+        }
+        let mut review = Review::new();
+        review.load_for_study(&dir, None);
+        match review.tray_face(NOW, 0) {
+            crate::tray::Face::Running { coming } => {
+                let decks: Vec<&str> = coming.iter().map(|item| item.deck.as_str()).collect();
+                assert!(decks.contains(&"Words"), "{decks:?}");
+                assert!(decks.contains(&"Phrases"), "{decks:?}");
+            }
+            other => panic!("{other:?}"),
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
